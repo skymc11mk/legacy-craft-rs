@@ -1,4 +1,4 @@
-name: Build PC and Android
+name: Build Legacy Craft RS
 
 on:
   push:
