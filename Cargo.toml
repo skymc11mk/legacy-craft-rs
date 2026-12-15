@@ -1,0 +1,8 @@
+[package]
+name = "legacy_craft_rs"
+version = "0.2.1"
+edition = "2021"
+
+[dependencies]
+macroquad = "0.4"
+noise = "0.9"

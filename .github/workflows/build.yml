@@ -1,0 +1,50 @@
+name: Build PC and Android
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux dependencies
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev
+      - name: Build Linux Release
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legacy-craft-linux
+          path: target/release/legacy_craft_rs
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows EXE
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legacy-craft-windows
+          path: target/release/legacy_craft_rs.exe
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: android-actions/setup-android@v3
+      - name: Install cargo-quad-apk
+        run: cargo install cargo-quad-apk
+      - name: Build Android APK
+        run: cargo quad-apk build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legacy-craft-android
+          path: target/release/apk/*.apk
