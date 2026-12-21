@@ -12,8 +12,8 @@ bincode = "1.3"
 [package.metadata.android]
 package_name = "com.skymc11mk.legacycraft"
 label = "Legacy Craft"
-android_version = 29
-target_sdk_version = 29
+android_version = 30
+target_sdk_version = 30
 min_sdk_version = 21
 build_targets = ["armv7-linux-androideabi", "aarch64-linux-android"]
 fullscreen = true
