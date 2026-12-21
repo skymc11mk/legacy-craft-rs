@@ -58,6 +58,12 @@ jobs:
           key: cargo-quad-apk-bin-v1
       - name: Install cargo-quad-apk
         run: command -v cargo-quad-apk || cargo install cargo-quad-apk
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+      - name: Verify rt.jar
+        run: ls -l "$JAVA_HOME/jre/lib/rt.jar"
       - name: Create signing keystore
         run: keytool -genkey -v -keystore "$RUNNER_TEMP/release.keystore" -alias lc -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=LegacyCraft,O=LC,C=US"
       - name: Fix NDK21 libunwind for new Rust
