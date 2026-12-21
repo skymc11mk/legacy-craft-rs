@@ -48,6 +48,9 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" --install "platforms;android-30" "build-tools;30.0.3" "ndk;${NDK_VERSION}" > /dev/null
+          find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 ! -name 30.0.3 -exec rm -rf {} + || sudo find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 ! -name 30.0.3 -exec rm -rf {} +
+          ls "$ANDROID_HOME/build-tools"
+          ls "$ANDROID_HOME/build-tools/30.0.3/dx"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
