@@ -13,10 +13,10 @@ jobs:
         include:
           - os: ubuntu-22.04
             name: legacy-craft-linux
-            path: target/release/legacy_craft_rs
+            path: target/release/legacy-craft-rs
           - os: windows-latest
             name: legacy-craft-windows
-            path: target/release/legacy_craft_rs.exe
+            path: target/release/legacy-craft-rs.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +60,12 @@ jobs:
         run: command -v cargo-quad-apk || cargo install cargo-quad-apk
       - name: Create signing keystore
         run: keytool -genkey -v -keystore "$RUNNER_TEMP/release.keystore" -alias lc -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=LegacyCraft,O=LC,C=US"
+      - name: Fix NDK21 libunwind for new Rust
+        run: |
+          for d in "$NDK_HOME"/toolchains/llvm/prebuilt/linux-x86_64/lib/gcc/*/4.9.x; do
+            echo 'INPUT(-lgcc)' > "$d/libunwind.a"
+            echo "patched $d"
+          done
       - name: Downgrade Cargo.lock to v3
         run: |
           if [ -f Cargo.lock ]; then sed -i 's/^version = 4$/version = 3/' Cargo.lock; head -3 Cargo.lock; fi
