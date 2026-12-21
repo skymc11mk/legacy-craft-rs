@@ -16,7 +16,7 @@ jobs:
           - os: windows-latest
             artifact: legacy-craft-windows
             bin: target/release/legacy_craft_rs.exe
-    runs-on: \${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,16 +28,18 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: \${{ matrix.artifact }}
-          path: \${{ matrix.bin }}
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bin }}
 
   build-android:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Build APK with Docker
+      - name: Pull Docker image
+        run: docker pull notfl3/cargo-apk
+      - name: Build APK
         run: |
-          docker run --rm -v "\$PWD":/root/src -w /root/src notfl3/cargo-apk cargo quad-apk build --release
+          docker run --rm -v "$PWD":/root/src -w /root/src notfl3/cargo-apk cargo quad-apk build --release
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
