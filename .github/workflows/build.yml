@@ -1,50 +1,59 @@
-name: Build Legacy Craft RS
+name: Build Legacy Craft
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
-  build-linux:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: legacy-craft-linux
+            bin: target/release/legacy_craft_rs
+          - os: windows-latest
+            artifact: legacy-craft-windows
+            bin: target/release/legacy_craft_rs.exe
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux dependencies
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev
-      - name: Build Linux Release
+      - name: Install Linux deps
+        if: runner.os == "Linux"
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxi-dev libgl1-mesa-dev libxrandr-dev libxcursor-dev libxinerama-dev
+      - name: Build release
         run: cargo build --release
-      - uses: actions/upload-artifact@v4
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: legacy-craft-linux
-          path: target/release/legacy_craft_rs
-
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Windows EXE
-        run: cargo build --release
-      - uses: actions/upload-artifact@v4
-        with:
-          name: legacy-craft-windows
-          path: target/release/legacy_craft_rs.exe
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bin }}
 
   build-android:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
         with:
-          targets: aarch64-linux-android
-      - uses: android-actions/setup-android@v3
-      - name: Install cargo-quad-apk
-        run: cargo install cargo-quad-apk
-      - name: Build Android APK
+          packages: "platform-tools"
+      - name: Install NDK and tools
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "ndk;25.2.9519653" "build-tools;30.0.3" "platforms;android-30"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/25.2.9519653" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/25.2.9519653" >> $GITHUB_ENV
+      - name: Add Rust targets and cargo-quad-apk
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          cargo install cargo-quad-apk
+      - name: Build APK
         run: cargo quad-apk build --release
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: legacy-craft-android
-          path: target/release/apk/*.apk
+          path: target/android-artifacts/release/apk/*.apk
