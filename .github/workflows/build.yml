@@ -83,6 +83,12 @@ jobs:
       - name: Downgrade Cargo.lock to v3
         run: |
           if [ -f Cargo.lock ]; then sed -i 's/^version = 4$/version = 3/' Cargo.lock; head -3 Cargo.lock; fi
+      - name: Make dependencies readable by cargo-quad-apk
+        run: |
+          cargo update -p idna_adapter --precise 1.2.0 || true
+          sed -i 's/^version = 4$/version = 3/' Cargo.lock
+          cargo fetch
+          grep -rl --include=Cargo.toml '^edition = "2024"' "$HOME/.cargo/registry/src" | while read -r f; do sed -i 's/^edition = "2024"/edition = "2021"/' "$f"; echo "patched $f"; done || true
       - name: Build APK
         env:
           CARGO_APK_RELEASE_KEYSTORE: ${{ runner.temp }}/release.keystore

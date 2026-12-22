@@ -2,6 +2,7 @@
 // - offline accounts (no Microsoft/Mojang login)
 // - open skins (downloaded from our own GitHub repo)
 // - downloads game packs from GitHub, then starts the game (src/game.rs)
+mod craft;
 mod game;
 
 use macroquad::prelude::*;
@@ -1265,7 +1266,11 @@ impl App {
         let _ = fs::create_dir_all(&dd);
         let _ = fs::remove_file(dd.join("crash.log"));
         let _ = fs::write(dd.join("running.marker"), "1");
-        game::run().await;
+        if vid.starts_with("craft") {
+            craft::run().await;
+        } else {
+            game::run().await;
+        }
         let _ = fs::remove_file(dd.join("running.marker"));
         set_default_camera();
         self.say("Back in launcher".to_string());

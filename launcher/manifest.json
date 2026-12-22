@@ -1,18 +1,42 @@
 {
   "versions": [
     {
+      "id": "craft-stage1",
+      "name": "Legacy Craft Voxel - Stage 1",
+      "notes": "New engine: world, physics, touch, mine/build",
+      "rev": 1,
+      "files": [
+        {
+          "path": "pack.json",
+          "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/packs/craft-stage1/pack.json"
+        }
+      ]
+    },
+    {
       "id": "v0.4.0",
       "name": "Legacy Craft RS 0.4.0",
       "notes": "Base game pack",
       "rev": 1,
       "files": [
-        { "path": "pack.json", "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/packs/v0.4.0/pack.json" }
+        {
+          "path": "pack.json",
+          "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/packs/v0.4.0/pack.json"
+        }
       ]
     }
   ],
   "skins": [
-    { "name": "classic_blue", "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/skins/classic_blue.png" },
-    { "name": "forest_green", "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/skins/forest_green.png" },
-    { "name": "sunset", "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/skins/sunset.png" }
+    {
+      "name": "classic_blue",
+      "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/skins/classic_blue.png"
+    },
+    {
+      "name": "forest_green",
+      "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/skins/forest_green.png"
+    },
+    {
+      "name": "sunset",
+      "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/skins/sunset.png"
+    }
   ]
 }
