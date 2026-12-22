@@ -19,6 +19,8 @@ target_sdk_version = 30
 min_sdk_version = 21
 build_targets = ["armv7-linux-androideabi", "aarch64-linux-android"]
 fullscreen = true
+res = "android_res"
+icon = "@mipmap/ic_launcher"
 
 [[package.metadata.android.permission]]
 name = "android.permission.INTERNET"

@@ -465,7 +465,6 @@ impl App {
             frame: 0,
         };
         app.refresh_skins();
-        app.fetch_manifest();
         app
     }
 
@@ -1218,6 +1217,9 @@ impl App {
     // ------------------------------------------------------------ frame
     fn frame(&mut self) -> Option<Action> {
         self.pointer();
+        if self.frame == 15 {
+            self.fetch_manifest();
+        }
         self.poll();
         self.blocked = self.osk.is_some();
         clear_background(BG);
@@ -1299,6 +1301,10 @@ fn window_conf() -> Conf {
 #[macroquad::main(window_conf)]
 async fn main() {
     install_panic_hook();
+    clear_background(BG);
+    draw_text("Legacy Craft", 40.0, 120.0, 48.0, TEXT);
+    draw_text("Starting...", 40.0, 170.0, 28.0, MUTED);
+    next_frame().await;
     let mut app = App::new();
     loop {
         let action = app.frame();
