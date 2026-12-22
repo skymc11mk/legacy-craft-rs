@@ -1,1334 +1,1305 @@
-// ============================================================================
-// LEGACY CRAFT RS v0.4.0
-// Single-file voxel sandbox inspired by Minecraft Legacy Console Edition
-// ============================================================================
+// Legacy Craft Launcher
+// - offline accounts (no Microsoft/Mojang login)
+// - open skins (downloaded from our own GitHub repo)
+// - downloads game packs from GitHub, then starts the game (src/game.rs)
+mod game;
 
 use macroquad::prelude::*;
-use noise::{NoiseFn, Perlin};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Mutex;
+use std::time::Duration;
 
-const CHUNK_SIZE: usize = 16;
-const CHUNK_HEIGHT: usize = 64;
-const SAVE_DIR: &str = ".legacy_craft";
+const REPO: &str = "skymc11mk/legacy-craft-rs";
+const PACKAGE: &str = "com.skymc11mk.legacycraft";
+const MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/launcher/manifest.json";
+const COL_W: f32 = 480.0;
 
-// ==================== BLOCK TYPES ====================
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[repr(u8)]
-enum BlockType {
-    Air = 0,
-    Grass = 1,
-    Dirt = 2,
-    Stone = 3,
-    WoodPlank = 4,
-    GoldBlock = 5,
-    Water = 6,
-    Wood = 7,
-    Leaves = 8,
-    Sand = 9,
+const BG: Color = Color::new(0.07, 0.08, 0.10, 1.0);
+const HEADER: Color = Color::new(0.10, 0.11, 0.14, 1.0);
+const PANEL: Color = Color::new(0.14, 0.16, 0.19, 1.0);
+const PANEL2: Color = Color::new(0.20, 0.22, 0.26, 1.0);
+const ACCENT: Color = Color::new(0.30, 0.69, 0.31, 1.0);
+const DANGER: Color = Color::new(0.80, 0.25, 0.25, 1.0);
+const ORANGE: Color = Color::new(0.95, 0.60, 0.15, 1.0);
+const MUTED: Color = Color::new(0.62, 0.66, 0.72, 1.0);
+const TEXT: Color = Color::new(0.95, 0.96, 0.97, 1.0);
+
+// ---------------------------------------------------------------- session
+// The game can read this: crate::current_session()
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub username: String,
+    pub skin_path: Option<PathBuf>,
+    pub version: String,
+    pub data_dir: PathBuf,
+    pub version_dir: PathBuf,
 }
 
-impl BlockType {
-    fn color(self) -> Color {
-        match self {
-            BlockType::Air => BLANK,
-            BlockType::Grass => Color::new(0.36, 0.66, 0.27, 1.0),
-            BlockType::Dirt => Color::new(0.52, 0.37, 0.25, 1.0),
-            BlockType::Stone => Color::new(0.48, 0.48, 0.50, 1.0),
-            BlockType::WoodPlank => Color::new(0.67, 0.52, 0.31, 1.0),
-            BlockType::GoldBlock => Color::new(0.92, 0.75, 0.20, 1.0),
-            BlockType::Water => Color::new(0.22, 0.50, 0.85, 0.72),
-            BlockType::Wood => Color::new(0.42, 0.30, 0.18, 1.0),
-            BlockType::Leaves => Color::new(0.20, 0.48, 0.18, 1.0),
-            BlockType::Sand => Color::new(0.85, 0.80, 0.55, 1.0),
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+#[allow(dead_code)]
+pub fn current_session() -> Option<Session> {
+    match SESSION.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------- paths
+#[cfg(target_os = "android")]
+fn data_dir() -> PathBuf {
+    PathBuf::from(format!("/data/data/{}/files", PACKAGE))
+}
+
+#[cfg(not(target_os = "android"))]
+fn data_dir() -> PathBuf {
+    PathBuf::from("legacy_craft_data")
+}
+
+fn skin_dir() -> PathBuf {
+    data_dir().join("skins")
+}
+
+// ---------------------------------------------------------------- data
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Profile {
+    name: String,
+    #[serde(default)]
+    skin: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Config {
+    #[serde(default)]
+    profiles: Vec<Profile>,
+    #[serde(default)]
+    selected_profile: usize,
+    #[serde(default)]
+    selected_version: String,
+    #[serde(default)]
+    installed: HashMap<String, u32>,
+}
+
+impl Config {
+    fn load() -> Config {
+        match fs::read(data_dir().join("config.json")) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Err(_) => Config::default(),
+        }
+    }
+    fn save(&self) {
+        let _ = fs::create_dir_all(data_dir());
+        if let Ok(s) = serde_json::to_vec_pretty(self) {
+            let _ = fs::write(data_dir().join("config.json"), s);
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Default)]
+struct FileEntry {
+    path: String,
+    url: String,
+}
+
+#[derive(Deserialize, Clone, Default)]
+struct VersionEntry {
+    id: String,
+    name: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    rev: u32,
+    #[serde(default)]
+    files: Vec<FileEntry>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+struct SkinEntry {
+    name: String,
+    url: String,
+}
+
+#[derive(Deserialize, Clone, Default)]
+struct Manifest {
+    #[serde(default)]
+    versions: Vec<VersionEntry>,
+    #[serde(default)]
+    skins: Vec<SkinEntry>,
+}
+
+// ---------------------------------------------------------------- helpers
+fn safe_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+fn safe_rel(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('/') && !s.contains("..") && !s.contains('\\')
+}
+
+fn valid_name(s: &str) -> Result<(), String> {
+    let n = s.chars().count();
+    if n < 3 || n > 16 {
+        return Err("Name must be 3-16 characters".to_string());
+    }
+    if !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err("Only letters, digits and _".to_string());
+    }
+    Ok(())
+}
+
+fn valid_png(b: &[u8]) -> bool {
+    if b.len() < 33 || b.len() > 2_000_000 {
+        return false;
+    }
+    if b[..8] != [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        return false;
+    }
+    let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+    let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+    w == 64 && (h == 32 || h == 64)
+}
+
+fn http_get(url: &str) -> Result<Vec<u8>, String> {
+    let resp = ureq::get(url)
+        .timeout(Duration::from_secs(30))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let mut buf: Vec<u8> = Vec::new();
+    resp.into_reader()
+        .take(64 * 1024 * 1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+// ---------------------------------------------------------------- network threads
+enum Net {
+    Manifest(Result<Manifest, String>),
+    Progress(usize, usize, String),
+    Installed(String, Result<u32, String>),
+    SkinReady(String, Result<(), String>),
+}
+
+fn spawn_manifest(tx: Sender<Net>, url: String) {
+    std::thread::spawn(move || {
+        let r = http_get(&url).and_then(|b| {
+            serde_json::from_slice::<Manifest>(&b).map_err(|e| format!("bad manifest: {}", e))
+        });
+        let _ = tx.send(Net::Manifest(r));
+    });
+}
+
+fn spawn_install(tx: Sender<Net>, v: VersionEntry) {
+    std::thread::spawn(move || {
+        let total = v.files.len();
+        let base = data_dir().join("versions").join(&v.id);
+        let res: Result<(), String> = (|| {
+            if !safe_id(&v.id) {
+                return Err("bad version id".to_string());
+            }
+            fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+            for (i, f) in v.files.iter().enumerate() {
+                if !safe_rel(&f.path) {
+                    return Err(format!("unsafe path {}", f.path));
+                }
+                let _ = tx.send(Net::Progress(i, total, f.path.clone()));
+                let bytes = http_get(&f.url)?;
+                let dest = base.join(&f.path);
+                if let Some(p) = dest.parent() {
+                    fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                }
+                fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+        let _ = tx.send(Net::Installed(v.id.clone(), res.map(|_| v.rev)));
+    });
+}
+
+fn spawn_skin(tx: Sender<Net>, name: String, url: String) {
+    std::thread::spawn(move || {
+        let res: Result<(), String> = (|| {
+            let b = http_get(&url)?;
+            if !valid_png(&b) {
+                return Err("not a valid 64x32/64x64 PNG".to_string());
+            }
+            fs::create_dir_all(skin_dir()).map_err(|e| e.to_string())?;
+            fs::write(skin_dir().join(format!("{}.png", name)), b).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        let _ = tx.send(Net::SkinReady(name.clone(), res));
+    });
+}
+
+// ---------------------------------------------------------------- drawing helpers
+fn lighten(c: Color, k: f32) -> Color {
+    Color::new((c.r * k).min(1.0), (c.g * k).min(1.0), (c.b * k).min(1.0), c.a)
+}
+
+fn txt(s: &str, x: f32, y: f32, size: f32, c: Color) {
+    draw_text(s, x, y, size, c);
+}
+
+fn txt_c(s: &str, cx: f32, cy: f32, size: f32, c: Color) {
+    let d = measure_text(s, None, size as u16, 1.0);
+    draw_text(s, cx - d.width / 2.0, cy + size * 0.32, size, c);
+}
+
+fn fit(s: &str, max_w: f32, size: f32) -> String {
+    if measure_text(s, None, size as u16, 1.0).width <= max_w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut t = out.clone();
+        t.push(ch);
+        t.push_str("..");
+        if measure_text(&t, None, size as u16, 1.0).width > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str("..");
+    out
+}
+
+fn wrap(s: &str, max_w: f32, size: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in s.lines() {
+        let mut cur = String::new();
+        for word in raw.split_whitespace() {
+            let t = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{} {}", cur, word)
+            };
+            if measure_text(&t, None, size as u16, 1.0).width > max_w && !cur.is_empty() {
+                lines.push(cur);
+                cur = word.to_string();
+            } else {
+                cur = t;
+            }
+        }
+        lines.push(cur);
+    }
+    lines
+}
+
+fn fill(img: &mut Image, x: u32, y: u32, w: u32, h: u32, c: Color) {
+    for j in y..(y + h) {
+        for i in x..(x + w) {
+            img.set_pixel(i, j, c);
+        }
+    }
+}
+
+fn make_default_skin() -> Texture2D {
+    let mut img = Image::gen_image_color(64, 32, Color::new(0.0, 0.0, 0.0, 0.0));
+    let skin = Color::new(0.78, 0.58, 0.45, 1.0);
+    let hair = Color::new(0.25, 0.16, 0.09, 1.0);
+    let shirt = Color::new(0.0, 0.67, 0.67, 1.0);
+    let pants = Color::new(0.20, 0.20, 0.62, 1.0);
+    let shoe = Color::new(0.30, 0.30, 0.30, 1.0);
+    let eye = Color::new(0.35, 0.30, 0.60, 1.0);
+    fill(&mut img, 8, 8, 8, 8, skin);
+    fill(&mut img, 8, 8, 8, 2, hair);
+    fill(&mut img, 9, 12, 2, 1, eye);
+    fill(&mut img, 13, 12, 2, 1, eye);
+    fill(&mut img, 20, 20, 8, 12, shirt);
+    fill(&mut img, 44, 20, 4, 12, shirt);
+    fill(&mut img, 44, 29, 4, 3, skin);
+    fill(&mut img, 4, 20, 4, 12, pants);
+    fill(&mut img, 4, 29, 4, 3, shoe);
+    let t = Texture2D::from_image(&img);
+    t.set_filter(FilterMode::Nearest);
+    t
+}
+
+fn draw_head(tex: &Texture2D, x: f32, y: f32, s: f32) {
+    draw_texture_ex(
+        tex,
+        x,
+        y,
+        WHITE,
+        DrawTextureParams {
+            dest_size: Some(vec2(s, s)),
+            source: Some(Rect::new(8.0, 8.0, 8.0, 8.0)),
+            ..Default::default()
+        },
+    );
+}
+
+fn draw_body(tex: &Texture2D, x: f32, y: f32, k: f32) {
+    let part = |sx: f32, sy: f32, sw: f32, sh: f32, dx: f32, dy: f32, flip: bool| {
+        draw_texture_ex(
+            tex,
+            x + dx * k,
+            y + dy * k,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(sw * k, sh * k)),
+                source: Some(Rect::new(sx, sy, sw, sh)),
+                flip_x: flip,
+                ..Default::default()
+            },
+        );
+    };
+    part(8.0, 8.0, 8.0, 8.0, 4.0, 0.0, false);
+    part(20.0, 20.0, 8.0, 12.0, 4.0, 8.0, false);
+    part(44.0, 20.0, 4.0, 12.0, 0.0, 8.0, false);
+    part(44.0, 20.0, 4.0, 12.0, 12.0, 8.0, true);
+    part(4.0, 20.0, 4.0, 12.0, 4.0, 20.0, false);
+    part(4.0, 20.0, 4.0, 12.0, 8.0, 20.0, true);
+}
+
+// ---------------------------------------------------------------- app
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Play = 0,
+    Accounts = 1,
+    Skins = 2,
+    About = 3,
+}
+
+enum Action {
+    Launch,
+}
+
+struct Osk {
+    text: String,
+    shift: bool,
+    error: String,
+    born: u64,
+}
+
+struct App {
+    cfg: Config,
+    manifest: Option<Manifest>,
+    loading: bool,
+    manifest_err: String,
+    tab: Tab,
+    tx: Sender<Net>,
+    rx: Receiver<Net>,
+    installing: Option<(String, usize, usize, String)>,
+    dl_skin: Option<String>,
+    toast: Option<(String, f64)>,
+    scroll: [f32; 4],
+    max_scroll: [f32; 4],
+    textures: HashMap<String, Texture2D>,
+    default_skin: Texture2D,
+    local_skins: Vec<String>,
+    osk: Option<Osk>,
+    crash: Option<String>,
+    u: f32,
+    mouse: Vec2,
+    last: Vec2,
+    press: Vec2,
+    drag: f32,
+    down: bool,
+    released: bool,
+    view: (f32, f32),
+    blocked: bool,
+    frame: u64,
+}
+
+impl App {
+    fn new() -> App {
+        let (tx, rx) = channel::<Net>();
+        let mut cfg = Config::load();
+        if cfg.selected_profile >= cfg.profiles.len() {
+            cfg.selected_profile = 0;
+        }
+        let dd = data_dir();
+        let crash_file = fs::read_to_string(dd.join("crash.log"))
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let unexpected = dd.join("running.marker").exists();
+        let crash = match (crash_file, unexpected) {
+            (Some(c), _) => Some(c),
+            (None, true) => Some(
+                "The game closed without an error message (native crash, or the system closed it)."
+                    .to_string(),
+            ),
+            _ => None,
+        };
+        let _ = fs::remove_file(dd.join("running.marker"));
+        let mut app = App {
+            cfg,
+            manifest: None,
+            loading: false,
+            manifest_err: String::new(),
+            tab: Tab::Play,
+            tx,
+            rx,
+            installing: None,
+            dl_skin: None,
+            toast: None,
+            scroll: [0.0; 4],
+            max_scroll: [0.0; 4],
+            textures: HashMap::new(),
+            default_skin: make_default_skin(),
+            local_skins: Vec::new(),
+            osk: None,
+            crash,
+            u: 1.0,
+            mouse: vec2(0.0, 0.0),
+            last: vec2(0.0, 0.0),
+            press: vec2(-1000.0, -1000.0),
+            drag: 0.0,
+            down: false,
+            released: false,
+            view: (0.0, 10000.0),
+            blocked: false,
+            frame: 0,
+        };
+        app.refresh_skins();
+        app.fetch_manifest();
+        app
+    }
+
+    fn say(&mut self, msg: String) {
+        self.toast = Some((msg, get_time()));
+    }
+
+    fn profile(&self) -> Option<Profile> {
+        self.cfg.profiles.get(self.cfg.selected_profile).cloned()
+    }
+
+    fn fetch_manifest(&mut self) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        self.manifest_err.clear();
+        spawn_manifest(self.tx.clone(), MANIFEST_URL.to_string());
+    }
+
+    fn refresh_skins(&mut self) {
+        let mut v: Vec<String> = Vec::new();
+        if let Ok(rd) = fs::read_dir(skin_dir()) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let is_png = p.extension().and_then(|x| x.to_str()) == Some("png");
+                if is_png {
+                    if let Some(n) = p.file_stem().and_then(|x| x.to_str()) {
+                        if safe_id(n) {
+                            v.push(n.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        v.sort();
+        self.local_skins = v;
+        self.textures.clear();
+    }
+
+    fn skin_tex(&mut self, name: &str) -> Texture2D {
+        if name.is_empty() {
+            return self.default_skin.clone();
+        }
+        if let Some(t) = self.textures.get(name) {
+            return t.clone();
+        }
+        let path = skin_dir().join(format!("{}.png", name));
+        match fs::read(&path) {
+            Ok(b) => {
+                if valid_png(&b) {
+                    let t = Texture2D::from_file_with_format(&b, None);
+                    t.set_filter(FilterMode::Nearest);
+                    self.textures.insert(name.to_string(), t.clone());
+                    t
+                } else {
+                    let _ = fs::remove_file(&path);
+                    self.default_skin.clone()
+                }
+            }
+            Err(_) => self.default_skin.clone(),
         }
     }
 
-    fn is_solid(self) -> bool {
-        !matches!(self, BlockType::Air | BlockType::Water)
+    fn set_skin(&mut self, name: &str) {
+        let idx = self.cfg.selected_profile;
+        if let Some(p) = self.cfg.profiles.get_mut(idx) {
+            p.skin = name.to_string();
+        }
+        self.cfg.save();
     }
 
-    fn is_liquid(self) -> bool {
-        matches!(self, BlockType::Water)
+    fn add_profile(&mut self, name: String) {
+        self.cfg.profiles.push(Profile {
+            name,
+            skin: String::new(),
+        });
+        self.cfg.selected_profile = self.cfg.profiles.len() - 1;
+        self.cfg.save();
     }
-}
 
-// ==================== CHUNK ====================
-#[derive(Clone, Serialize, Deserialize)]
-struct Chunk {
-    cx: i32,
-    cz: i32,
-    blocks: Vec<BlockType>,
-}
+    // ------------------------------------------------------------ input
+    fn content_range(&self) -> (f32, f32) {
+        let u = self.u;
+        let top = 60.0 * u;
+        let mut bottom = screen_height() - 58.0 * u;
+        if self.tab == Tab::Play {
+            bottom -= 92.0 * u;
+        }
+        (top, bottom)
+    }
 
-impl Chunk {
-    fn new(cx: i32, cz: i32, seed: u32) -> Self {
-        let perlin = Perlin::new(seed);
-        let mut blocks = vec![BlockType::Air; CHUNK_SIZE * CHUNK_HEIGHT * CHUNK_SIZE];
-
-        for x in 0..CHUNK_SIZE {
-            for z in 0..CHUNK_SIZE {
-                let wx = cx as f64 * CHUNK_SIZE as f64 + x as f64;
-                let wz = cz as f64 * CHUNK_SIZE as f64 + z as f64;
-
-                let base_noise = perlin.get([wx * 0.018, wz * 0.018]);
-                let detail_noise = perlin.get([wx * 0.06, wz * 0.06]) * 0.25;
-                let raw_h = ((base_noise + detail_noise + 1.0) * 11.0 + 6.0) as usize;
-                let h = raw_h.min(CHUNK_HEIGHT - 8);
-
-                for y in 0..=h {
-                    let block = if y == h {
-                        if h <= 10 {
-                            BlockType::Sand
-                        } else {
-                            BlockType::Grass
-                        }
-                    } else if y + 3 >= h {
-                        if h <= 10 {
-                            BlockType::Sand
-                        } else {
-                            BlockType::Dirt
-                        }
-                    } else {
-                        BlockType::Stone
-                    };
-                    blocks[Self::idx(x, y, z)] = block;
+    fn pointer(&mut self) {
+        self.frame += 1;
+        self.u = (screen_width().min(screen_height() * 0.62) / COL_W).max(0.5);
+        let (mx, my) = mouse_position();
+        self.mouse = vec2(mx, my);
+        let pressed = is_mouse_button_pressed(MouseButton::Left);
+        self.down = is_mouse_button_down(MouseButton::Left);
+        self.released = is_mouse_button_released(MouseButton::Left);
+        if pressed {
+            self.press = self.mouse;
+            self.drag = 0.0;
+            self.last = self.mouse;
+        }
+        if self.down {
+            let d = self.mouse - self.last;
+            self.drag += d.length();
+            if self.osk.is_none() && self.drag > 8.0 * self.u {
+                let (t, b) = self.content_range();
+                if self.press.y >= t && self.press.y <= b {
+                    let i = self.tab as usize;
+                    self.scroll[i] -= d.y;
                 }
+            }
+        }
+        self.last = self.mouse;
+        let i = self.tab as usize;
+        let mx_s = self.max_scroll[i].max(0.0);
+        self.scroll[i] = self.scroll[i].max(0.0).min(mx_s);
+    }
 
-                // Water lakes/sea level
-                let sea_level = 10;
-                if h < sea_level {
-                    for y in h + 1..=sea_level {
-                        blocks[Self::idx(x, y, z)] = BlockType::Water;
-                    }
-                }
+    fn clicked(&self, r: Rect) -> bool {
+        !self.blocked
+            && self.released
+            && self.drag < 14.0 * self.u
+            && r.contains(self.press)
+            && self.press.y >= self.view.0
+            && self.press.y <= self.view.1
+    }
 
-                // Trees on grass above water
-                if h > 12 && h + 7 < CHUNK_HEIGHT {
-                    let tree_hash = (x as i32 * 374761393 + z as i32 * 668265263 + cx * 144269 + cz * 97)
-                        .rem_euclid(997);
-                    if tree_hash == 0 {
-                        for ty in 1..=4 {
-                            blocks[Self::idx(x, h + ty, z)] = BlockType::Wood;
-                        }
-                        for dy in 3..=5 {
-                            let radius = if dy == 5 { 0 } else { 1 };
-                            for dx in -radius..=radius {
-                                for dz in -radius..=radius {
-                                    if dx == 0 && dz == 0 && dy < 5 {
-                                        continue;
-                                    }
-                                    let lx = (x as i32 + dx).clamp(0, CHUNK_SIZE as i32 - 1) as usize;
-                                    let lz = (z as i32 + dz).clamp(0, CHUNK_SIZE as i32 - 1) as usize;
-                                    let ly = h + dy;
-                                    if ly < CHUNK_HEIGHT {
-                                        let idx = Self::idx(lx, ly, lz);
-                                        if blocks[idx] == BlockType::Air {
-                                            blocks[idx] = BlockType::Leaves;
-                                        }
-                                    }
+    fn button(&self, r: Rect, label: &str, bg: Color, enabled: bool) -> bool {
+        let hot = enabled
+            && !self.blocked
+            && self.down
+            && r.contains(self.press)
+            && r.contains(self.mouse)
+            && self.drag < 14.0 * self.u;
+        let base = if enabled {
+            bg
+        } else {
+            Color::new(0.25, 0.26, 0.28, 1.0)
+        };
+        let c = if hot { lighten(base, 1.25) } else { base };
+        draw_rectangle(r.x, r.y, r.w, r.h, c);
+        draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, Color::new(0.0, 0.0, 0.0, 0.35));
+        let size = (r.h * 0.42).min(30.0 * self.u);
+        let fg = if enabled { WHITE } else { MUTED };
+        txt_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0, size, fg);
+        enabled && self.clicked(r)
+    }
+
+    fn set_max(&mut self, idx: usize, content_h: f32) {
+        let (t, b) = self.content_range();
+        self.max_scroll[idx] = (content_h - (b - t)).max(0.0);
+    }
+
+    // ------------------------------------------------------------ network results
+    fn poll(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Net::Manifest(r) => {
+                    self.loading = false;
+                    match r {
+                        Ok(mf) => {
+                            self.manifest = Some(mf);
+                            self.manifest_err.clear();
+                            if self.cfg.selected_version.is_empty() {
+                                let first = self
+                                    .manifest
+                                    .as_ref()
+                                    .and_then(|x| x.versions.first())
+                                    .map(|v| v.id.clone());
+                                if let Some(id) = first {
+                                    self.cfg.selected_version = id;
                                 }
                             }
                         }
+                        Err(e) => {
+                            self.manifest_err = e;
+                        }
+                    }
+                }
+                Net::Progress(i, t, l) => {
+                    if let Some(s) = self.installing.as_mut() {
+                        s.1 = i;
+                        s.2 = t;
+                        s.3 = l;
+                    }
+                }
+                Net::Installed(id, r) => {
+                    self.installing = None;
+                    match r {
+                        Ok(rev) => {
+                            self.cfg.installed.insert(id.clone(), rev);
+                            self.cfg.save();
+                            self.say(format!("Installed {}", id));
+                        }
+                        Err(e) => self.say(format!("Install failed: {}", e)),
+                    }
+                }
+                Net::SkinReady(name, r) => {
+                    self.dl_skin = None;
+                    match r {
+                        Ok(()) => {
+                            self.refresh_skins();
+                            self.set_skin(&name);
+                            self.say(format!("Skin {} ready", name));
+                        }
+                        Err(e) => self.say(format!("Skin failed: {}", e)),
                     }
                 }
             }
         }
-
-        Chunk { cx, cz, blocks }
     }
 
-    #[inline]
-    fn idx(x: usize, y: usize, z: usize) -> usize {
-        x + z * CHUNK_SIZE + y * CHUNK_SIZE * CHUNK_SIZE
-    }
+    // ------------------------------------------------------------ tabs
+    fn tab_play(&mut self) {
+        let u = self.u;
+        let (top, bottom) = self.content_range();
+        self.view = (top, bottom);
+        let x0 = (screen_width() - COL_W * u) / 2.0;
+        let pad = 10.0 * u;
+        let x = x0 + pad;
+        let w = COL_W * u - 2.0 * pad;
+        let start = top + pad - self.scroll[0];
+        let mut y = start;
 
-    fn get(&self, x: usize, y: usize, z: usize) -> BlockType {
-        if y >= CHUNK_HEIGHT || x >= CHUNK_SIZE || z >= CHUNK_SIZE {
-            return BlockType::Air;
-        }
-        self.blocks[Self::idx(x, y, z)]
-    }
-
-    fn set(&mut self, x: usize, y: usize, z: usize, block: BlockType) {
-        if y < CHUNK_HEIGHT && x < CHUNK_SIZE && z < CHUNK_SIZE {
-            self.blocks[Self::idx(x, y, z)] = block;
-        }
-    }
-}
-
-// ==================== ENTITIES ====================
-#[derive(Clone)]
-struct Entity {
-    pos: Vec3,
-    kind: u8,
-    phase: f32,
-}
-
-// ==================== WORLD ====================
-struct World {
-    seed: u32,
-    render_distance: i32,
-    chunks: HashMap<(i32, i32), Chunk>,
-    entities: Vec<Entity>,
-}
-
-impl World {
-    fn new(seed: u32, render_distance: i32) -> Self {
-        let mut w = Self {
-            seed,
-            render_distance,
-            chunks: HashMap::new(),
-            entities: Vec::new(),
-        };
-        for i in 0..24 {
-            w.entities.push(Entity {
-                pos: vec3((i * 6 - 40) as f32, 25.0, ((i * 11) % 80 - 40) as f32),
-                kind: (i % 2) as u8,
-                phase: i as f32 * 0.7,
-            });
-        }
-        w
-    }
-
-    fn get_chunk(&self, cx: i32, cz: i32) -> Option<&Chunk> {
-        self.chunks.get(&(cx, cz))
-    }
-
-    fn get_chunk_mut(&mut self, cx: i32, cz: i32) -> Option<&mut Chunk> {
-        self.chunks.get_mut(&(cx, cz))
-    }
-
-    fn load_chunk(&mut self, cx: i32, cz: i32) {
-        if !self.chunks.contains_key(&(cx, cz)) {
-            self.chunks.insert((cx, cz), Chunk::new(cx, cz, self.seed));
-        }
-    }
-
-    fn update_chunks_around(&mut self, px: f32, pz: f32) {
-        let pcx = (px / CHUNK_SIZE as f32).floor() as i32;
-        let pcz = (pz / CHUNK_SIZE as f32).floor() as i32;
-        let load_rd = self.render_distance + 1;
-
-        for dx in -load_rd..=load_rd {
-            for dz in -load_rd..=load_rd {
-                self.load_chunk(pcx + dx, pcz + dz);
-            }
-        }
-
-        let keep_rd = self.render_distance + 3;
-        self.chunks.retain(|&(cx, cz), _| {
-            (cx - pcx).abs() <= keep_rd && (cz - pcz).abs() <= keep_rd
-        });
-    }
-
-    fn get_block(&self, wx: i32, wy: i32, wz: i32) -> BlockType {
-        if wy < 0 || wy as usize >= CHUNK_HEIGHT {
-            return BlockType::Air;
-        }
-        let cx = wx.div_euclid(CHUNK_SIZE as i32);
-        let cz = wz.div_euclid(CHUNK_SIZE as i32);
-        let lx = wx.rem_euclid(CHUNK_SIZE as i32) as usize;
-        let lz = wz.rem_euclid(CHUNK_SIZE as i32) as usize;
-        self.get_chunk(cx, cz)
-            .map(|c| c.get(lx, wy as usize, lz))
-            .unwrap_or(BlockType::Air)
-    }
-
-    fn set_block(&mut self, wx: i32, wy: i32, wz: i32, block: BlockType) {
-        if wy < 0 || wy as usize >= CHUNK_HEIGHT {
-            return;
-        }
-        let cx = wx.div_euclid(CHUNK_SIZE as i32);
-        let cz = wz.div_euclid(CHUNK_SIZE as i32);
-        let lx = wx.rem_euclid(CHUNK_SIZE as i32) as usize;
-        let lz = wz.rem_euclid(CHUNK_SIZE as i32) as usize;
-        if let Some(c) = self.get_chunk_mut(cx, cz) {
-            c.set(lx, wy as usize, lz, block);
-        }
-    }
-
-    fn get_surface_y(&self, wx: i32, wz: i32) -> f32 {
-        for wy in (0..CHUNK_HEIGHT as i32).rev() {
-            if self.get_block(wx, wy, wz).is_solid() {
-                return wy as f32 + 1.0;
-            }
-        }
-        12.0
-    }
-
-    fn draw_entities(&self) {
-        let t = get_time() as f32;
-        for e in &self.entities {
-            let offset = vec3(
-                (t * 0.6 + e.phase).sin() * 2.5,
-                0.0,
-                (t * 0.4 + e.phase).cos() * 2.5,
+        if let Some(c) = self.crash.clone() {
+            let lines = wrap(&c, w - 20.0 * u, 15.0 * u);
+            let shown = lines.len().min(9);
+            let h = (44.0 + shown as f32 * 18.0 + 52.0) * u;
+            draw_rectangle(x, y, w, h, Color::new(0.28, 0.10, 0.10, 1.0));
+            txt(
+                "Last session crashed:",
+                x + 10.0 * u,
+                y + 26.0 * u,
+                20.0 * u,
+                Color::new(1.0, 0.6, 0.6, 1.0),
             );
-            let pos = e.pos + offset;
-            let color = match e.kind {
-                0 => Color::new(0.93, 0.68, 0.75, 1.0),
-                _ => Color::new(0.90, 0.90, 0.88, 1.0),
-            };
-            draw_cube(pos, vec3(0.8, 0.6, 0.8), None, color);
-            draw_cube(pos + vec3(0.0, 0.45, 0.0), vec3(0.45, 0.45, 0.45), None, color);
-        }
-    }
-}
-
-// ==================== PLAYER ====================
-struct Player {
-    pos: Vec3,
-    velocity: Vec3,
-    yaw: f32,
-    pitch: f32,
-    on_ground: bool,
-}
-
-impl Player {
-    fn new() -> Self {
-        Self {
-            pos: vec3(8.0, 45.0, 8.0),
-            velocity: Vec3::ZERO,
-            yaw: 0.0,
-            pitch: -0.2,
-            on_ground: false,
-        }
-    }
-
-    fn forward(&self) -> Vec3 {
-        vec3(
-            self.yaw.cos() * self.pitch.cos(),
-            self.pitch.sin(),
-            self.yaw.sin() * self.pitch.cos(),
-        )
-        .normalize()
-    }
-
-    fn update(
-        &mut self,
-        dt: f32,
-        world: &World,
-        move_vec: Vec2,
-        touch_look: Vec2,
-        mouse_look: Vec2,
-        jump_pressed: bool,
-    ) {
-        let speed = 5.5;
-        let gravity = -22.0;
-        let jump_force = 8.6;
-
-        if is_key_down(KeyCode::Left) {
-            self.yaw -= 2.0 * dt;
-        }
-        if is_key_down(KeyCode::Right) {
-            self.yaw += 2.0 * dt;
-        }
-        if is_key_down(KeyCode::Up) {
-            self.pitch = (self.pitch + 2.0 * dt).min(1.45);
-        }
-        if is_key_down(KeyCode::Down) {
-            self.pitch = (self.pitch - 2.0 * dt).max(-1.45);
-        }
-        self.yaw += mouse_look.x * 0.004;
-        self.pitch = (self.pitch - mouse_look.y * 0.004).clamp(-1.45, 1.45);
-        self.yaw += touch_look.x * 2.0 * dt;
-        self.pitch = (self.pitch + touch_look.y * 2.0 * dt).clamp(-1.45, 1.45);
-
-        let flat_fwd = vec3(self.yaw.cos(), 0.0, self.yaw.sin()).normalize();
-        let right = vec3(-flat_fwd.z, 0.0, flat_fwd.x);
-
-        let mut mv = Vec3::ZERO;
-        if is_key_down(KeyCode::W) {
-            mv += flat_fwd;
-        }
-        if is_key_down(KeyCode::S) {
-            mv -= flat_fwd;
-        }
-        if is_key_down(KeyCode::D) {
-            mv += right;
-        }
-        if is_key_down(KeyCode::A) {
-            mv -= right;
-        }
-        mv += flat_fwd * move_vec.y + right * move_vec.x;
-
-        if mv.length_squared() > 0.01 {
-            let d = mv.normalize();
-            self.velocity.x = d.x * speed;
-            self.velocity.z = d.z * speed;
-        } else {
-            self.velocity.x = 0.0;
-            self.velocity.z = 0.0;
+            for (i, l) in lines.iter().take(shown).enumerate() {
+                txt(
+                    &fit(l, w - 20.0 * u, 15.0 * u),
+                    x + 10.0 * u,
+                    y + (48.0 + i as f32 * 18.0) * u,
+                    15.0 * u,
+                    TEXT,
+                );
+            }
+            let br = Rect::new(x + w - 120.0 * u, y + h - 46.0 * u, 110.0 * u, 38.0 * u);
+            if self.button(br, "Dismiss", DANGER, true) {
+                self.crash = None;
+                let _ = fs::remove_file(data_dir().join("crash.log"));
+            }
+            y += h + pad;
         }
 
-        let want_jump = is_key_down(KeyCode::Space) || jump_pressed || move_vec.y > 0.9;
-        if want_jump && self.on_ground {
-            self.velocity.y = jump_force;
-            self.on_ground = false;
-        }
-
-        self.velocity.y += gravity * dt;
-
-        let next_x = self.pos.x + self.velocity.x * dt;
-        let next_z = self.pos.z + self.velocity.z * dt;
-        let step_h = world.get_surface_y(next_x.floor() as i32, next_z.floor() as i32);
-        if step_h <= self.pos.y + 1.15 {
-            self.pos.x = next_x;
-            self.pos.z = next_z;
-        }
-
-        self.pos.y += self.velocity.y * dt;
-        let ground = world.get_surface_y(self.pos.x.floor() as i32, self.pos.z.floor() as i32);
-
-        if self.pos.y <= ground {
-            self.pos.y = ground;
-            self.velocity.y = 0.0;
-            self.on_ground = true;
-        } else {
-            self.on_ground = false;
-        }
-
-        if self.pos.y < -15.0 {
-            self.pos = vec3(8.0, 50.0, 8.0);
-            self.velocity = Vec3::ZERO;
-        }
-    }
-
-    fn try_break(&mut self, world: &mut World) -> Option<(i32, i32)> {
-        let target = self.pos + vec3(0.0, 1.62, 0.0) + self.forward() * 4.5;
-        let wx = target.x.floor() as i32;
-        let wy = target.y.floor() as i32;
-        let wz = target.z.floor() as i32;
-        let b = world.get_block(wx, wy, wz);
-        if b.is_solid() {
-            world.set_block(wx, wy, wz, BlockType::Air);
-            return Some((
-                wx.div_euclid(CHUNK_SIZE as i32),
-                wz.div_euclid(CHUNK_SIZE as i32),
-            ));
-        }
-        None
-    }
-
-    fn try_place(&mut self, world: &mut World, block: BlockType) -> Option<(i32, i32)> {
-        if block == BlockType::Air {
-            return None;
-        }
-        let target = self.pos + vec3(0.0, 1.62, 0.0) + self.forward() * 4.5;
-        let wx = target.x.floor() as i32;
-        let wy = target.y.floor() as i32;
-        let wz = target.z.floor() as i32;
-        if world.get_block(wx, wy, wz) == BlockType::Air {
-            world.set_block(wx, wy, wz, block);
-            return Some((
-                wx.div_euclid(CHUNK_SIZE as i32),
-                wz.div_euclid(CHUNK_SIZE as i32),
-            ));
-        }
-        None
-    }
-}
-
-// ==================== INVENTORY ====================
-struct Inventory {
-    selected: usize,
-    slots: [BlockType; 9],
-}
-
-impl Inventory {
-    fn new() -> Self {
-        Self {
-            selected: 0,
-            slots: [
-                BlockType::Stone,
-                BlockType::Grass,
-                BlockType::Dirt,
-                BlockType::Wood,
-                BlockType::WoodPlank,
-                BlockType::Leaves,
-                BlockType::GoldBlock,
-                BlockType::Sand,
-                BlockType::Water,
-            ],
-        }
-    }
-
-    fn selected_block(&self) -> BlockType {
-        self.slots[self.selected.min(self.slots.len() - 1)]
-    }
-
-    fn handle_hotbar_input(&mut self, sw: f32, sh: f32) -> bool {
-        if is_key_pressed(KeyCode::Key1) { self.selected = 0; return true; }
-        if is_key_pressed(KeyCode::Key2) { self.selected = 1; return true; }
-        if is_key_pressed(KeyCode::Key3) { self.selected = 2; return true; }
-        if is_key_pressed(KeyCode::Key4) { self.selected = 3; return true; }
-        if is_key_pressed(KeyCode::Key5) { self.selected = 4; return true; }
-        if is_key_pressed(KeyCode::Key6) { self.selected = 5; return true; }
-        if is_key_pressed(KeyCode::Key7) { self.selected = 6; return true; }
-        if is_key_pressed(KeyCode::Key8) { self.selected = 7; return true; }
-        if is_key_pressed(KeyCode::Key9) { self.selected = 8; return true; }
-
-        let (size, start_x, y) = Self::layout(sw, sh);
-
-        if is_mouse_button_pressed(MouseButton::Left) {
-            let (mx, my) = mouse_position();
-            for i in 0..9 {
-                let x = start_x + i as f32 * (size + 4.0);
-                if mx >= x && mx <= x + size && my >= y && my <= y + size {
-                    self.selected = i;
-                    return true;
-                }
+        // account card
+        let h = 72.0 * u;
+        let r = Rect::new(x, y, w, h);
+        draw_rectangle(r.x, r.y, r.w, r.h, PANEL);
+        match self.profile() {
+            Some(p) => {
+                let t = self.skin_tex(&p.skin);
+                draw_head(&t, x + 12.0 * u, y + 12.0 * u, 48.0 * u);
+                txt(&fit(&p.name, w - 90.0 * u, 28.0 * u), x + 74.0 * u, y + 34.0 * u, 28.0 * u, TEXT);
+                txt("Offline account - tap to switch", x + 74.0 * u, y + 57.0 * u, 16.0 * u, MUTED);
+            }
+            None => {
+                txt("No account yet", x + 14.0 * u, y + 32.0 * u, 26.0 * u, TEXT);
+                txt("Tap here to add one", x + 14.0 * u, y + 57.0 * u, 16.0 * u, ORANGE);
             }
         }
+        if self.clicked(r) {
+            self.tab = Tab::Accounts;
+        }
+        y += h + pad;
 
-        for t in touches() {
-            if t.phase == TouchPhase::Started {
-                for i in 0..9 {
-                    let x = start_x + i as f32 * (size + 4.0);
-                    if t.position.x >= x
-                        && t.position.x <= x + size
-                        && t.position.y >= y
-                        && t.position.y <= y + size
-                    {
-                        self.selected = i;
-                        return true;
-                    }
-                }
+        // versions header
+        txt("Versions", x, y + 22.0 * u, 24.0 * u, TEXT);
+        if self.loading {
+            txt("loading...", x + w - 100.0 * u, y + 22.0 * u, 18.0 * u, MUTED);
+        } else if self.button(Rect::new(x + w - 90.0 * u, y, 90.0 * u, 32.0 * u), "Refresh", PANEL2, true) {
+            self.fetch_manifest();
+        }
+        y += 40.0 * u;
+
+        if !self.manifest_err.is_empty() {
+            let err = self.manifest_err.clone();
+            for l in wrap(&format!("Could not load list: {}", err), w, 15.0 * u).iter().take(4) {
+                txt(&fit(l, w, 15.0 * u), x, y + 14.0 * u, 15.0 * u, Color::new(1.0, 0.6, 0.6, 1.0));
+                y += 18.0 * u;
             }
-        }
-        false
-    }
-
-    fn layout(sw: f32, sh: f32) -> (f32, f32, f32) {
-        let size = (sw / 14.0).clamp(34.0, 50.0);
-        let gap = 4.0;
-        let total = 9.0 * size + 8.0 * gap;
-        let start_x = (sw - total) / 2.0;
-        let y = sh - size - 10.0;
-        (size, start_x, y)
-    }
-
-    fn draw(&self, sw: f32, sh: f32) {
-        let (size, start_x, y) = Self::layout(sw, sh);
-        for (i, block) in self.slots.iter().enumerate() {
-            let x = start_x + i as f32 * (size + 4.0);
-            let bg = if i == self.selected {
-                Color::new(0.90, 0.85, 0.40, 0.90)
-            } else {
-                Color::new(0.15, 0.15, 0.20, 0.75)
-            };
-            draw_rectangle(x, y, size, size, bg);
-            draw_rectangle_lines(x, y, size, size, 2.0, WHITE);
-            let inner = size * 0.55;
-            draw_rectangle(
-                x + (size - inner) / 2.0,
-                y + (size - inner) / 2.0,
-                inner,
-                inner,
-                block.color(),
-            );
-            draw_text(&format!("{}", i + 1), x + 3.0, y + 14.0, 12.0, WHITE);
-        }
-    }
-}
-
-// ==================== MESH & RENDERER ====================
-struct ChunkMesh {
-    mesh: Mesh,
-}
-
-impl ChunkMesh {
-    fn build(chunk: &Chunk, world: &World) -> Self {
-        let mut vertices: Vec<Vertex> = Vec::new();
-        let mut indices: Vec<u16> = Vec::new();
-
-        for x in 0..CHUNK_SIZE {
-            for y in 0..CHUNK_HEIGHT {
-                for z in 0..CHUNK_SIZE {
-                    let block = chunk.get(x, y, z);
-                    if block == BlockType::Air {
-                        continue;
-                    }
-
-                    let wx = chunk.cx * CHUNK_SIZE as i32 + x as i32;
-                    let wy = y as i32;
-                    let wz = chunk.cz * CHUNK_SIZE as i32 + z as i32;
-                    let color = block.color();
-
-                    if block.is_liquid() {
-                        if world.get_block(wx + 1, wy, wz) == BlockType::Air {
-                            add_face(&mut vertices, &mut indices, x, y, z, Face::Right, color);
-                        }
-                        if world.get_block(wx - 1, wy, wz) == BlockType::Air {
-                            add_face(&mut vertices, &mut indices, x, y, z, Face::Left, color);
-                        }
-                        if world.get_block(wx, wy + 1, wz) == BlockType::Air {
-                            add_face(&mut vertices, &mut indices, x, y, z, Face::Top, color);
-                        }
-                        if world.get_block(wx, wy, wz + 1) == BlockType::Air {
-                            add_face(&mut vertices, &mut indices, x, y, z, Face::Front, color);
-                        }
-                        if world.get_block(wx, wy, wz - 1) == BlockType::Air {
-                            add_face(&mut vertices, &mut indices, x, y, z, Face::Back, color);
-                        }
-                        continue;
-                    }
-
-                    if !world.get_block(wx + 1, wy, wz).is_solid() {
-                        add_face(&mut vertices, &mut indices, x, y, z, Face::Right, color);
-                    }
-                    if !world.get_block(wx - 1, wy, wz).is_solid() {
-                        add_face(&mut vertices, &mut indices, x, y, z, Face::Left, color);
-                    }
-                    if !world.get_block(wx, wy + 1, wz).is_solid() {
-                        add_face(&mut vertices, &mut indices, x, y, z, Face::Top, color);
-                    }
-                    if !world.get_block(wx, wy - 1, wz).is_solid() {
-                        add_face(&mut vertices, &mut indices, x, y, z, Face::Bottom, color);
-                    }
-                    if !world.get_block(wx, wy, wz + 1).is_solid() {
-                        add_face(&mut vertices, &mut indices, x, y, z, Face::Front, color);
-                    }
-                    if !world.get_block(wx, wy, wz - 1).is_solid() {
-                        add_face(&mut vertices, &mut indices, x, y, z, Face::Back, color);
-                    }
-                }
-            }
+            y += pad;
         }
 
-        ChunkMesh {
-            mesh: Mesh {
-                vertices,
-                indices,
-                texture: None,
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Face {
-    Right,
-    Left,
-    Top,
-    Bottom,
-    Front,
-    Back,
-}
-
-fn add_face(
-    vertices: &mut Vec<Vertex>,
-    indices: &mut Vec<u16>,
-    x: usize,
-    y: usize,
-    z: usize,
-    face: Face,
-    color: Color,
-) {
-    let base = vertices.len() as u16;
-    let fx = x as f32;
-    let fy = y as f32;
-    let fz = z as f32;
-
-    let (p0, p1, p2, p3, normal) = match face {
-        Face::Right => (
-            vec3(fx + 1.0, fy, fz),
-            vec3(fx + 1.0, fy + 1.0, fz),
-            vec3(fx + 1.0, fy + 1.0, fz + 1.0),
-            vec3(fx + 1.0, fy, fz + 1.0),
-            Vec4::new(1.0, 0.0, 0.0, 0.0),
-        ),
-        Face::Left => (
-            vec3(fx, fy, fz + 1.0),
-            vec3(fx, fy + 1.0, fz + 1.0),
-            vec3(fx, fy + 1.0, fz),
-            vec3(fx, fy, fz),
-            Vec4::new(-1.0, 0.0, 0.0, 0.0),
-        ),
-        Face::Top => (
-            vec3(fx, fy + 1.0, fz),
-            vec3(fx, fy + 1.0, fz + 1.0),
-            vec3(fx + 1.0, fy + 1.0, fz + 1.0),
-            vec3(fx + 1.0, fy + 1.0, fz),
-            Vec4::new(0.0, 1.0, 0.0, 0.0),
-        ),
-        Face::Bottom => (
-            vec3(fx, fy, fz),
-            vec3(fx + 1.0, fy, fz),
-            vec3(fx + 1.0, fy, fz + 1.0),
-            vec3(fx, fy, fz + 1.0),
-            Vec4::new(0.0, -1.0, 0.0, 0.0),
-        ),
-        Face::Front => (
-            vec3(fx, fy, fz + 1.0),
-            vec3(fx + 1.0, fy, fz + 1.0),
-            vec3(fx + 1.0, fy + 1.0, fz + 1.0),
-            vec3(fx, fy + 1.0, fz + 1.0),
-            Vec4::new(0.0, 0.0, 1.0, 0.0),
-        ),
-        Face::Back => (
-            vec3(fx + 1.0, fy, fz),
-            vec3(fx, fy, fz),
-            vec3(fx, fy + 1.0, fz),
-            vec3(fx + 1.0, fy + 1.0, fz),
-            Vec4::new(0.0, 0.0, -1.0, 0.0),
-        ),
-    };
-
-    let c = [
-        (color.r * 255.0) as u8,
-        (color.g * 255.0) as u8,
-        (color.b * 255.0) as u8,
-        (color.a * 255.0) as u8,
-    ];
-
-    for p in [p0, p1, p2, p3] {
-        vertices.push(Vertex {
-            position: p,
-            uv: Vec2::ZERO,
-            color: c,
-            normal,
-        });
-    }
-    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-}
-
-struct ChunkRenderer {
-    meshes: HashMap<(i32, i32), ChunkMesh>,
-}
-
-impl ChunkRenderer {
-    fn new() -> Self {
-        Self {
-            meshes: HashMap::new(),
-        }
-    }
-
-    fn ensure(&mut self, cx: i32, cz: i32, world: &World) {
-        if !self.meshes.contains_key(&(cx, cz)) {
-            if let Some(chunk) = world.get_chunk(cx, cz) {
-                self.meshes.insert((cx, cz), ChunkMesh::build(chunk, world));
-            }
-        }
-    }
-
-    fn draw(&self) {
-        for m in self.meshes.values() {
-            if !m.mesh.vertices.is_empty() {
-                draw_mesh(&m.mesh);
-            }
-        }
-    }
-
-    fn invalidate(&mut self, cx: i32, cz: i32) {
-        for dx in -1..=1 {
-            for dz in -1..=1 {
-                self.meshes.remove(&(cx + dx, cz + dz));
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.meshes.clear();
-    }
-}
-
-// ==================== TOUCH CONTROLS ====================
-struct TouchState {
-    move_vec: Vec2,
-    look_vec: Vec2,
-    break_pressed: bool,
-    place_pressed: bool,
-    jump_pressed: bool,
-    back_pressed: bool,
-}
-
-struct TouchControls {
-    joystick_active: bool,
-    joystick_center: Vec2,
-    joystick_pos: Vec2,
-    look_last: Option<Vec2>,
-}
-
-impl TouchControls {
-    fn new() -> Self {
-        Self {
-            joystick_active: false,
-            joystick_center: Vec2::ZERO,
-            joystick_pos: Vec2::ZERO,
-            look_last: None,
-        }
-    }
-
-    fn update(&mut self) -> TouchState {
-        let mut state = TouchState {
-            move_vec: Vec2::ZERO,
-            look_vec: Vec2::ZERO,
-            break_pressed: false,
-            place_pressed: false,
-            jump_pressed: false,
-            back_pressed: false,
+        let versions: Vec<VersionEntry> = match &self.manifest {
+            Some(m) => m.versions.clone(),
+            None => Vec::new(),
         };
+        if versions.is_empty() && !self.loading && self.manifest_err.is_empty() {
+            txt("No versions published yet.", x, y + 20.0 * u, 18.0 * u, MUTED);
+            y += 36.0 * u;
+        }
+        for v in versions.iter() {
+            let h = 84.0 * u;
+            let r = Rect::new(x, y, w, h);
+            let sel = self.cfg.selected_version == v.id;
+            draw_rectangle(r.x, r.y, r.w, r.h, PANEL);
+            if sel {
+                draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0, ACCENT);
+            }
+            txt(&fit(&v.name, w - 28.0 * u, 26.0 * u), x + 14.0 * u, y + 32.0 * u, 26.0 * u, TEXT);
+            let (st, col) = match self.cfg.installed.get(&v.id).copied() {
+                Some(rv) if rv >= v.rev => ("Installed", ACCENT),
+                Some(_) => ("Update available", ORANGE),
+                None => ("Not installed", MUTED),
+            };
+            txt(st, x + 14.0 * u, y + 58.0 * u, 18.0 * u, col);
+            txt(&fit(&v.notes, w - 28.0 * u, 15.0 * u), x + 14.0 * u, y + 76.0 * u, 15.0 * u, MUTED);
+            if sel {
+                txt("SELECTED", x + w - 100.0 * u, y + 58.0 * u, 16.0 * u, ACCENT);
+            }
+            if self.clicked(r) {
+                self.cfg.selected_version = v.id.clone();
+                self.cfg.save();
+            }
+            y += h + pad;
+        }
+        let total = y - start + pad;
+        self.set_max(0, total);
+    }
 
+    fn footer_play(&mut self) -> Option<Action> {
+        let u = self.u;
         let sw = screen_width();
         let sh = screen_height();
-        let touches_list = touches();
-        let mut joystick_active = false;
-        let mut new_look_last: Option<Vec2> = None;
+        let fb = 92.0 * u;
+        let y = sh - 58.0 * u - fb;
+        draw_rectangle(0.0, y, sw, fb, HEADER);
+        self.view = (0.0, sh);
+        let x0 = (sw - COL_W * u) / 2.0;
+        let w = COL_W * u - 20.0 * u;
+        let x = x0 + 10.0 * u;
 
-        for touch in touches_list {
-            let pos = touch.position;
-
-            let in_hotbar = pos.y > sh - 68.0 && pos.x > sw * 0.12 && pos.x < sw * 0.88;
-            if in_hotbar {
-                continue;
-            }
-
-            if pos.x < sw * 0.42 && pos.y > sh * 0.45 {
-                joystick_active = true;
-                if !self.joystick_active {
-                    self.joystick_center = pos;
-                }
-                self.joystick_pos = pos;
-                let d = pos - self.joystick_center;
-                let len = d.length();
-                if len > 5.0 {
-                    state.move_vec = d / len * (len / 85.0).min(1.0);
-                }
-            }
-
-            if pos.x > sw * 0.42 && pos.y < sh * 0.68 {
-                if let Some(last) = self.look_last {
-                    let delta = pos - last;
-                    state.look_vec += vec2(delta.x, -delta.y) * 0.012;
-                }
-                new_look_last = Some(pos);
-            }
-
-            if touch.phase == TouchPhase::Started {
-                if pos.x > sw * 0.78 && pos.y > sh * 0.68 {
-                    state.break_pressed = true;
-                }
-                if pos.x > sw * 0.56 && pos.x <= sw * 0.78 && pos.y > sh * 0.68 {
-                    state.place_pressed = true;
-                }
-                if pos.x > sw * 0.56
-                    && pos.x <= sw * 0.78
-                    && pos.y > sh * 0.48
-                    && pos.y <= sh * 0.68
-                {
-                    state.jump_pressed = true;
-                }
-                if pos.x < 95.0 && pos.y < 55.0 {
-                    state.back_pressed = true;
-                }
-            }
+        if let Some((id, i, t, l)) = self.installing.clone() {
+            let frac = if t == 0 { 0.0 } else { i as f32 / t as f32 };
+            draw_rectangle(x, y + 16.0 * u, w, 26.0 * u, PANEL2);
+            draw_rectangle(x, y + 16.0 * u, w * frac, 26.0 * u, ACCENT);
+            txt_c(&format!("Installing {}  {}/{}", id, i, t), x + w / 2.0, y + 29.0 * u, 17.0 * u, WHITE);
+            txt(&fit(&l, w, 15.0 * u), x, y + 64.0 * u, 15.0 * u, MUTED);
+            return None;
         }
 
-        self.joystick_active = joystick_active;
-        self.look_last = new_look_last;
-        state
-    }
-
-    fn draw(&self, sw: f32, sh: f32) {
-        let (jcx, jcy) = if self.joystick_active {
-            (self.joystick_center.x, self.joystick_center.y)
-        } else {
-            (110.0, sh - 110.0)
+        let sel_id = self.cfg.selected_version.clone();
+        let ver: Option<VersionEntry> = match &self.manifest {
+            Some(m) => m.versions.iter().find(|v| v.id == sel_id).cloned(),
+            None => None,
         };
-        draw_circle(jcx, jcy, 58.0, Color::new(0.35, 0.35, 0.45, 0.35));
-        draw_circle_lines(jcx, jcy, 58.0, 2.0, Color::new(1.0, 1.0, 1.0, 0.5));
-        if self.joystick_active {
-            draw_circle(
-                self.joystick_pos.x,
-                self.joystick_pos.y,
-                26.0,
-                Color::new(0.88, 0.88, 0.98, 0.80),
-            );
-        } else {
-            draw_circle(jcx, jcy, 26.0, Color::new(0.72, 0.72, 0.80, 0.60));
+        let have_profile = !self.cfg.profiles.is_empty();
+        // kind: 0 = nothing, 1 = play, 2 = install/update
+        let (label, enabled, kind) = match &ver {
+            None => ("NO VERSION".to_string(), false, 0),
+            Some(v) => match self.cfg.installed.get(&v.id).copied() {
+                Some(rv) if rv >= v.rev => {
+                    if have_profile {
+                        ("PLAY".to_string(), true, 1)
+                    } else {
+                        ("ADD AN ACCOUNT FIRST".to_string(), true, 1)
+                    }
+                }
+                Some(_) => ("UPDATE".to_string(), true, 2),
+                None => ("INSTALL".to_string(), true, 2),
+            },
+        };
+        let br = Rect::new(x, y + 12.0 * u, w, 66.0 * u);
+        if self.button(br, &label, ACCENT, enabled) {
+            if kind == 1 {
+                if have_profile {
+                    return Some(Action::Launch);
+                } else {
+                    self.tab = Tab::Accounts;
+                }
+            } else if let Some(v) = ver {
+                let n = v.files.len();
+                self.installing = Some((v.id.clone(), 0, n, String::new()));
+                spawn_install(self.tx.clone(), v);
+            }
+        }
+        None
+    }
+
+    fn tab_accounts(&mut self) {
+        let u = self.u;
+        let (top, bottom) = self.content_range();
+        self.view = (top, bottom);
+        let x0 = (screen_width() - COL_W * u) / 2.0;
+        let pad = 10.0 * u;
+        let x = x0 + pad;
+        let w = COL_W * u - 2.0 * pad;
+        let start = top + pad - self.scroll[1];
+        let mut y = start;
+
+        txt("Offline accounts - no Microsoft login needed.", x, y + 16.0 * u, 16.0 * u, MUTED);
+        y += 30.0 * u;
+
+        let profs = self.cfg.profiles.clone();
+        let mut del: Option<usize> = None;
+        let mut sel: Option<usize> = None;
+        for (i, p) in profs.iter().enumerate() {
+            let h = 72.0 * u;
+            let r = Rect::new(x, y, w, h);
+            draw_rectangle(r.x, r.y, r.w, r.h, PANEL);
+            if i == self.cfg.selected_profile {
+                draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0, ACCENT);
+            }
+            let t = self.skin_tex(&p.skin);
+            draw_head(&t, x + 12.0 * u, y + 12.0 * u, 48.0 * u);
+            txt(&fit(&p.name, w - 160.0 * u, 28.0 * u), x + 74.0 * u, y + 34.0 * u, 28.0 * u, TEXT);
+            let sub = if i == self.cfg.selected_profile { "Selected" } else { "Tap to select" };
+            let subc = if i == self.cfg.selected_profile { ACCENT } else { MUTED };
+            txt(sub, x + 74.0 * u, y + 57.0 * u, 16.0 * u, subc);
+            let dr = Rect::new(x + w - 60.0 * u, y + 16.0 * u, 46.0 * u, 40.0 * u);
+            if self.button(dr, "X", DANGER, true) {
+                del = Some(i);
+            } else if self.clicked(r) {
+                sel = Some(i);
+            }
+            y += h + pad;
+        }
+        if let Some(i) = sel {
+            self.cfg.selected_profile = i;
+            self.cfg.save();
+        }
+        if let Some(i) = del {
+            self.cfg.profiles.remove(i);
+            if self.cfg.selected_profile >= self.cfg.profiles.len() {
+                self.cfg.selected_profile = self.cfg.profiles.len().saturating_sub(1);
+            }
+            self.cfg.save();
         }
 
-        draw_circle(sw - 76.0, sh - 76.0, 42.0, Color::new(0.82, 0.22, 0.22, 0.82));
-        draw_circle_lines(sw - 76.0, sh - 76.0, 42.0, 2.0, WHITE);
-        draw_text("BREAK", sw - 112.0, sh - 71.0, 15.0, WHITE);
-
-        draw_circle(sw - 176.0, sh - 76.0, 42.0, Color::new(0.22, 0.78, 0.28, 0.82));
-        draw_circle_lines(sw - 176.0, sh - 76.0, 42.0, 2.0, WHITE);
-        draw_text("PLACE", sw - 212.0, sh - 71.0, 15.0, WHITE);
-
-        draw_circle(sw - 176.0, sh - 172.0, 36.0, Color::new(0.25, 0.55, 0.90, 0.80));
-        draw_circle_lines(sw - 176.0, sh - 172.0, 36.0, 2.0, WHITE);
-        draw_text("JUMP", sw - 204.0, sh - 167.0, 14.0, WHITE);
-
-        draw_rectangle(10.0, 10.0, 78.0, 38.0, Color::new(0.28, 0.28, 0.38, 0.80));
-        draw_rectangle_lines(10.0, 10.0, 78.0, 38.0, 2.0, WHITE);
-        draw_text("MENU", 22.0, 35.0, 17.0, WHITE);
+        if self.button(Rect::new(x, y, w, 60.0 * u), "+ ADD ACCOUNT", ACCENT, true) {
+            self.osk = Some(Osk {
+                text: String::new(),
+                shift: false,
+                error: String::new(),
+                born: self.frame,
+            });
+        }
+        y += 60.0 * u + pad;
+        let total = y - start + pad;
+        self.set_max(1, total);
     }
-}
 
-// ==================== STORAGE ====================
-#[derive(Serialize, Deserialize)]
-struct SaveData {
-    seed: u32,
-    chunks: Vec<Chunk>,
-    pos: (f32, f32, f32),
-    yaw: f32,
-    pitch: f32,
-}
+    fn tab_skins(&mut self) {
+        let u = self.u;
+        let (top, bottom) = self.content_range();
+        self.view = (top, bottom);
+        let x0 = (screen_width() - COL_W * u) / 2.0;
+        let pad = 10.0 * u;
+        let x = x0 + pad;
+        let w = COL_W * u - 2.0 * pad;
+        let start = top + pad - self.scroll[2];
+        let mut y = start;
 
-fn save_dir() -> PathBuf {
-    let mut p = if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home)
-    } else if let Ok(appdata) = std::env::var("APPDATA") {
-        PathBuf::from(appdata)
-    } else if let Ok(profile) = std::env::var("USERPROFILE") {
-        PathBuf::from(profile)
-    } else {
-        PathBuf::from(".")
-    };
-    p.push(SAVE_DIR);
-    let _ = fs::create_dir_all(&p);
-    p
-}
-
-fn save_world(world: &World, player: &Player, filename: &str) -> std::io::Result<()> {
-    let data = SaveData {
-        seed: world.seed,
-        chunks: world.chunks.values().cloned().collect(),
-        pos: (player.pos.x, player.pos.y, player.pos.z),
-        yaw: player.yaw,
-        pitch: player.pitch,
-    };
-    let bytes = bincode::serialize(&data)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    fs::write(save_dir().join(filename), bytes)
-}
-
-fn load_world(filename: &str) -> Option<(World, Player)> {
-    let bytes = fs::read(save_dir().join(filename)).ok()?;
-    let data: SaveData = bincode::deserialize(&bytes).ok()?;
-    let mut world = World::new(data.seed, 4);
-    for chunk in data.chunks {
-        world.chunks.insert((chunk.cx, chunk.cz), chunk);
-    }
-    let mut player = Player::new();
-    player.pos = vec3(data.pos.0, data.pos.1, data.pos.2);
-    player.yaw = data.yaw;
-    player.pitch = data.pitch;
-    Some((world, player))
-}
-
-// ==================== LAUNCHER DATA ====================
-#[derive(Clone)]
-struct MapInfo {
-    title: &'static str,
-    tag: &'static str,
-    seed: u32,
-}
-
-fn available_maps() -> Vec<MapInfo> {
-    vec![
-        MapInfo { title: "Legacy Console Hills", tag: "FREE WORLD", seed: 303 },
-        MapInfo { title: "Fun Week Arena", tag: "FREE MINIGAME", seed: 101 },
-        MapInfo { title: "Sky Glide Course", tag: "FREE MINIGAME", seed: 202 },
-        MapInfo { title: "Infinite Plains", tag: "FREE WORLD", seed: 505 },
-    ]
-}
-
-#[derive(Clone)]
-struct LauncherData {
-    username: String,
-    map_index: usize,
-    low_spec: bool,
-}
-
-impl LauncherData {
-    fn load() -> Self {
-        let mut d = Self {
-            username: "LegacyPlayer".to_string(),
-            map_index: 0,
-            low_spec: false,
+        let prof = match self.profile() {
+            Some(p) => p,
+            None => {
+                txt("Add an account first (ACCOUNTS tab).", x, y + 24.0 * u, 20.0 * u, ORANGE);
+                self.set_max(2, 60.0 * u);
+                return;
+            }
         };
-        if let Ok(content) = fs::read_to_string(save_dir().join("profile.txt")) {
-            for line in content.lines() {
-                if let Some(v) = line.strip_prefix("username=") {
-                    d.username = v.trim().to_string();
-                } else if let Some(v) = line.strip_prefix("map=") {
-                    d.map_index = v.trim().parse().unwrap_or(0);
-                } else if let Some(v) = line.strip_prefix("low_spec=") {
-                    d.low_spec = v.trim() == "true";
+
+        txt(&format!("Skin for {}", prof.name), x, y + 22.0 * u, 22.0 * u, TEXT);
+        y += 34.0 * u;
+        let k = 5.0 * u;
+        let t = self.skin_tex(&prof.skin);
+        let bx = x + (w - 16.0 * k) / 2.0;
+        draw_rectangle(x, y, w, 32.0 * k + 16.0 * u, PANEL);
+        draw_body(&t, bx, y + 8.0 * u, k);
+        y += 32.0 * k + 16.0 * u + pad;
+
+        txt("Pick a skin (free - tap to use)", x, y + 18.0 * u, 18.0 * u, MUTED);
+        y += 30.0 * u;
+
+        // name, is_local, url
+        let mut entries: Vec<(String, bool, String)> = vec![(String::new(), true, String::new())];
+        for n in self.local_skins.iter() {
+            entries.push((n.clone(), true, String::new()));
+        }
+        if let Some(m) = &self.manifest {
+            for s in m.skins.iter() {
+                if safe_id(&s.name) && !self.local_skins.contains(&s.name) {
+                    entries.push((s.name.clone(), false, s.url.clone()));
                 }
             }
         }
-        d
+
+        let gap = 8.0 * u;
+        let cwid = (w - gap * 2.0) / 3.0;
+        let ch = 150.0 * u;
+        let kk = 2.4 * u;
+        for (idx, (name, local, url)) in entries.iter().enumerate() {
+            let col = (idx % 3) as f32;
+            let row = (idx / 3) as f32;
+            let r = Rect::new(x + col * (cwid + gap), y + row * (ch + gap), cwid, ch);
+            draw_rectangle(r.x, r.y, r.w, r.h, PANEL);
+            if prof.skin == *name {
+                draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0, ACCENT);
+            }
+            if *local {
+                let tx = self.skin_tex(name);
+                draw_body(&tx, r.x + (r.w - 16.0 * kk) / 2.0, r.y + 10.0 * u, kk);
+            } else {
+                txt_c("GET", r.x + r.w / 2.0, r.y + 50.0 * u, 26.0 * u, ORANGE);
+            }
+            let label = if name.is_empty() { "Default" } else { name.as_str() };
+            txt_c(&fit(label, r.w - 8.0 * u, 16.0 * u), r.x + r.w / 2.0, r.y + ch - 18.0 * u, 16.0 * u, TEXT);
+            if self.clicked(r) {
+                if *local {
+                    self.set_skin(name);
+                } else if self.dl_skin.is_none() {
+                    self.dl_skin = Some(name.clone());
+                    spawn_skin(self.tx.clone(), name.clone(), url.clone());
+                    self.say(format!("Downloading {}...", name));
+                }
+            }
+        }
+        let rows = ((entries.len() + 2) / 3) as f32;
+        y += rows * (ch + gap);
+        let total = y - start + pad;
+        self.set_max(2, total);
     }
 
-    fn save(&self) {
-        let content = format!(
-            "username={}\nmap={}\nlow_spec={}\n",
-            self.username, self.map_index, self.low_spec
-        );
-        let _ = fs::write(save_dir().join("profile.txt"), content);
+    fn tab_about(&mut self) {
+        let u = self.u;
+        let (top, bottom) = self.content_range();
+        self.view = (top, bottom);
+        let x0 = (screen_width() - COL_W * u) / 2.0;
+        let pad = 10.0 * u;
+        let x = x0 + pad;
+        let w = COL_W * u - 2.0 * pad;
+        let start = top + pad - self.scroll[3];
+        let mut y = start;
+
+        let info: Vec<(&str, String)> = vec![
+            ("Accounts", "Offline only. No Microsoft/Mojang login. Any name, 3-16 characters.".to_string()),
+            ("Skins", "Free. Add 64x32 or 64x64 PNG files to the skins list in launcher/manifest.json.".to_string()),
+            ("Game files", format!("Downloaded from github.com/{}", REPO)),
+            ("Data folder", data_dir().display().to_string()),
+            ("Manifest", MANIFEST_URL.to_string()),
+            ("Package", PACKAGE.to_string()),
+        ];
+        for (k, v) in info.iter() {
+            txt(k, x, y + 20.0 * u, 20.0 * u, ACCENT);
+            y += 26.0 * u;
+            for l in wrap(v, w, 16.0 * u).iter() {
+                txt(&fit(l, w, 16.0 * u), x, y + 14.0 * u, 16.0 * u, TEXT);
+                y += 20.0 * u;
+            }
+            y += 10.0 * u;
+        }
+        if self.button(Rect::new(x, y, w, 54.0 * u), "CHECK FOR UPDATES", PANEL2, true) {
+            self.fetch_manifest();
+        }
+        y += 54.0 * u + pad;
+        let total = y - start + pad;
+        self.set_max(3, total);
+    }
+
+    // ------------------------------------------------------------ chrome
+    fn chrome(&mut self) {
+        let u = self.u;
+        let sw = screen_width();
+        let sh = screen_height();
+        self.view = (0.0, sh);
+        draw_rectangle(0.0, 0.0, sw, 60.0 * u, HEADER);
+        txt_c("LEGACY CRAFT", sw / 2.0, 24.0 * u, 30.0 * u, TEXT);
+        txt_c("launcher", sw / 2.0, 46.0 * u, 15.0 * u, MUTED);
+
+        let tb = 58.0 * u;
+        let ty = sh - tb;
+        draw_rectangle(0.0, ty, sw, tb, HEADER);
+        let x0 = (sw - COL_W * u) / 2.0;
+        let tw = COL_W * u / 4.0;
+        let tabs = [
+            (Tab::Play, "PLAY"),
+            (Tab::Accounts, "ACCOUNTS"),
+            (Tab::Skins, "SKINS"),
+            (Tab::About, "ABOUT"),
+        ];
+        for (i, (t, name)) in tabs.iter().enumerate() {
+            let r = Rect::new(x0 + i as f32 * tw, ty, tw, tb);
+            let on = self.tab == *t;
+            if on {
+                draw_rectangle(r.x, r.y, r.w, 4.0 * u, ACCENT);
+            }
+            let c = if on { TEXT } else { MUTED };
+            txt_c(name, r.x + r.w / 2.0, r.y + tb / 2.0, 17.0 * u, c);
+            if self.clicked(r) {
+                self.tab = *t;
+            }
+        }
+
+        if let Some((msg, t0)) = self.toast.clone() {
+            if get_time() - t0 < 3.0 {
+                let w = (COL_W * u - 20.0 * u).min(sw - 20.0 * u);
+                let bx = (sw - w) / 2.0;
+                let by = ty - 96.0 * u - 44.0 * u;
+                draw_rectangle(bx, by, w, 36.0 * u, Color::new(0.0, 0.0, 0.0, 0.85));
+                txt_c(&fit(&msg, w - 16.0 * u, 16.0 * u), sw / 2.0, by + 18.0 * u, 16.0 * u, WHITE);
+            } else {
+                self.toast = None;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ on-screen keyboard
+    fn draw_osk(&mut self) {
+        let mut osk = match self.osk.take() {
+            Some(o) => o,
+            None => return,
+        };
+        let u = self.u;
+        let sw = screen_width();
+        let sh = screen_height();
+        let live = self.frame > osk.born;
+        self.blocked = !live;
+        self.view = (0.0, sh);
+
+        draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.6));
+        let kh = 48.0 * u;
+        let gap = 6.0 * u;
+        let pad = 10.0 * u;
+        let panel_h = 116.0 * u + 5.0 * (kh + gap) + pad;
+        let py = sh - panel_h;
+        draw_rectangle(0.0, py, sw, panel_h, PANEL);
+        let x0 = (sw - COL_W * u) / 2.0;
+        let w = COL_W * u - 2.0 * pad;
+        let x = x0 + pad;
+
+        txt("New offline account - username (3-16)", x, py + 28.0 * u, 18.0 * u, MUTED);
+        let fr = Rect::new(x, py + 40.0 * u, w, 50.0 * u);
+        draw_rectangle(fr.x, fr.y, fr.w, fr.h, BG);
+        draw_rectangle_lines(fr.x, fr.y, fr.w, fr.h, 2.0, ACCENT);
+        let blink = ((get_time() * 2.0) as i64) % 2 == 0;
+        let shown = format!("{}{}", osk.text, if blink { "|" } else { " " });
+        txt(&shown, x + 12.0 * u, py + 74.0 * u, 30.0 * u, TEXT);
+        if !osk.error.is_empty() {
+            txt(&osk.error, x, py + 108.0 * u, 16.0 * u, Color::new(1.0, 0.5, 0.5, 1.0));
+        }
+
+        // physical keyboard support (desktop)
+        while let Some(ch) = get_char_pressed() {
+            if (ch.is_ascii_alphanumeric() || ch == '_') && osk.text.len() < 16 {
+                osk.text.push(ch);
+                osk.error.clear();
+            }
+        }
+        if is_key_pressed(KeyCode::Backspace) {
+            osk.text.pop();
+        }
+        let mut submit = is_key_pressed(KeyCode::Enter);
+        let mut cancel = false;
+
+        let kw = (w - 9.0 * gap) / 10.0;
+        let mut ky = py + 116.0 * u;
+        let rows = ["1234567890", "qwertyuiop", "asdfghjkl"];
+        for row in rows.iter() {
+            let n = row.chars().count() as f32;
+            let rw = n * kw + (n - 1.0) * gap;
+            let mut kx = x + (w - rw) / 2.0;
+            for ch in row.chars() {
+                let c = if osk.shift { ch.to_ascii_uppercase() } else { ch };
+                if self.button(Rect::new(kx, ky, kw, kh), &c.to_string(), PANEL2, true) && osk.text.len() < 16 {
+                    osk.text.push(c);
+                    osk.error.clear();
+                }
+                kx += kw + gap;
+            }
+            ky += kh + gap;
+        }
+
+        // zxcvbnm row with shift + backspace
+        let sb = kw * 1.5;
+        let rw = 7.0 * kw + 6.0 * gap + 2.0 * (sb + gap);
+        let mut kx = x + (w - rw) / 2.0;
+        let shift_col = if osk.shift { ACCENT } else { PANEL2 };
+        if self.button(Rect::new(kx, ky, sb, kh), "Aa", shift_col, true) {
+            osk.shift = !osk.shift;
+        }
+        kx += sb + gap;
+        for ch in "zxcvbnm".chars() {
+            let c = if osk.shift { ch.to_ascii_uppercase() } else { ch };
+            if self.button(Rect::new(kx, ky, kw, kh), &c.to_string(), PANEL2, true) && osk.text.len() < 16 {
+                osk.text.push(c);
+                osk.error.clear();
+            }
+            kx += kw + gap;
+        }
+        if self.button(Rect::new(kx, ky, sb, kh), "<-", DANGER, true) {
+            osk.text.pop();
+        }
+        ky += kh + gap;
+
+        // bottom row
+        let cancel_w = w * 0.3;
+        let us_w = w * 0.2;
+        let ok_w = w - cancel_w - us_w - 2.0 * gap;
+        if self.button(Rect::new(x, ky, cancel_w, kh), "Cancel", PANEL2, true) {
+            cancel = true;
+        }
+        if self.button(Rect::new(x + cancel_w + gap, ky, us_w, kh), "_", PANEL2, true) && osk.text.len() < 16 {
+            osk.text.push('_');
+            osk.error.clear();
+        }
+        if self.button(Rect::new(x + cancel_w + us_w + 2.0 * gap, ky, ok_w, kh), "ADD", ACCENT, true) {
+            submit = true;
+        }
+
+        if submit && !cancel {
+            match valid_name(&osk.text) {
+                Err(e) => {
+                    osk.error = e;
+                }
+                Ok(()) => {
+                    let dup = self
+                        .cfg
+                        .profiles
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&osk.text));
+                    if dup {
+                        osk.error = "That name is already used".to_string();
+                    } else {
+                        let n = osk.text.clone();
+                        self.add_profile(n);
+                        cancel = true;
+                    }
+                }
+            }
+        }
+        if !cancel {
+            self.osk = Some(osk);
+        }
+        self.blocked = false;
+    }
+
+    // ------------------------------------------------------------ frame
+    fn frame(&mut self) -> Option<Action> {
+        self.pointer();
+        self.poll();
+        self.blocked = self.osk.is_some();
+        clear_background(BG);
+        match self.tab {
+            Tab::Play => self.tab_play(),
+            Tab::Accounts => self.tab_accounts(),
+            Tab::Skins => self.tab_skins(),
+            Tab::About => self.tab_about(),
+        }
+        let mut action = None;
+        if self.tab == Tab::Play {
+            action = self.footer_play();
+        }
+        self.chrome();
+        self.draw_osk();
+        action
+    }
+
+    async fn launch(&mut self) {
+        let prof = match self.profile() {
+            Some(p) => p,
+            None => return,
+        };
+        let vid = self.cfg.selected_version.clone();
+        let dd = data_dir();
+        let skin_path = if prof.skin.is_empty() {
+            None
+        } else {
+            let p = skin_dir().join(format!("{}.png", prof.skin));
+            if p.exists() {
+                Some(p)
+            } else {
+                None
+            }
+        };
+        let s = Session {
+            username: prof.name.clone(),
+            skin_path,
+            version: vid.clone(),
+            data_dir: dd.clone(),
+            version_dir: dd.join("versions").join(&vid),
+        };
+        if let Ok(mut g) = SESSION.lock() {
+            *g = Some(s);
+        }
+        let _ = fs::create_dir_all(&dd);
+        let _ = fs::remove_file(dd.join("crash.log"));
+        let _ = fs::write(dd.join("running.marker"), "1");
+        game::run().await;
+        let _ = fs::remove_file(dd.join("running.marker"));
+        set_default_camera();
+        self.say("Back in launcher".to_string());
     }
 }
 
-// ==================== UI HELPERS ====================
-fn in_rect(px: f32, py: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
-    px >= rx && px <= rx + rw && py >= ry && py <= ry + rh
-}
-
-fn button(x: f32, y: f32, w: f32, h: f32, label: &str, active: bool) -> bool {
-    let (mx, my) = mouse_position();
-    let hover = in_rect(mx, my, x, y, w, h);
-    let clicked = is_mouse_button_pressed(MouseButton::Left) && hover;
-    let bg = if active {
-        Color::new(0.28, 0.62, 0.32, 1.0)
-    } else if hover {
-        Color::new(0.36, 0.40, 0.48, 1.0)
-    } else {
-        Color::new(0.20, 0.23, 0.30, 1.0)
-    };
-    draw_rectangle(x, y, w, h, bg);
-    draw_rectangle_lines(x, y, w, h, 2.0, WHITE);
-    draw_text(label, x + 14.0, y + h * 0.65, 20.0, WHITE);
-    clicked
-}
-
-fn sky_color(t: f32) -> Color {
-    if t < 0.45 {
-        Color::new(0.53, 0.81, 0.92, 1.0)
-    } else if t < 0.55 {
-        Color::new(1.0, 0.55, 0.24, 1.0)
-    } else if t < 0.65 {
-        Color::new(0.40, 0.25, 0.35, 1.0)
-    } else {
-        Color::new(0.04, 0.05, 0.12, 1.0)
-    }
-}
-
-// ==================== APP SCREEN ====================
-#[derive(PartialEq, Eq)]
-enum AppScreen {
-    Launcher,
-    AccountModal,
-    Loading,
-    InGame,
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("{}", info);
+        eprintln!("{}", msg);
+        let d = data_dir();
+        let _ = fs::create_dir_all(&d);
+        let _ = fs::write(d.join("crash.log"), msg);
+    }));
 }
 
 fn window_conf() -> Conf {
     Conf {
-        window_title: "Legacy Craft RS".to_owned(),
-        window_width: 1280,
-        window_height: 720,
+        window_title: "Legacy Craft Launcher".to_string(),
+        window_width: 540,
+        window_height: 900,
         ..Default::default()
     }
 }
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    let mut data = LauncherData::load();
-    let maps = available_maps();
-    let mut screen = AppScreen::Launcher;
-    let mut name_buf = data.username.clone();
-
-    let mut world: Option<World> = None;
-    let mut player = Player::new();
-    let mut renderer = ChunkRenderer::new();
-    let mut inventory = Inventory::new();
-    let mut touch = TouchControls::new();
-    let mut look_active = false;
-
-    let mut loading_progress = 0.0f32;
-    let mut loading_target_rd = 4;
-    let mut loading_seed = 303u32;
-
+    install_panic_hook();
+    let mut app = App::new();
     loop {
-        let dt = get_frame_time();
-        let sw = screen_width();
-        let sh = screen_height();
-
-        match screen {
-            AppScreen::Launcher => {
-                clear_background(Color::new(0.09, 0.11, 0.15, 1.0));
-                draw_rectangle(0.0, 0.0, sw, 64.0, Color::new(0.14, 0.16, 0.22, 1.0));
-                draw_line(0.0, 64.0, sw, 64.0, 2.0, GOLD);
-                draw_text("LEGACY CRAFT RS", 24.0, 42.0, 26.0, WHITE);
-
-                let aw = 210.0;
-                let ax = sw - aw - 20.0;
-                if button(
-                    ax,
-                    12.0,
-                    aw,
-                    40.0,
-                    &format!("Offline: {}", data.username),
-                    false,
-                ) {
-                    name_buf = data.username.clone();
-                    screen = AppScreen::AccountModal;
-                }
-
-                let px = 28.0;
-                let py = 86.0;
-                let pw = (sw * 0.48).max(320.0);
-                let ph = (sh - 195.0).max(200.0);
-                draw_rectangle(px, py, pw, ph, Color::new(0.13, 0.15, 0.20, 1.0));
-                draw_rectangle_lines(px, py, pw, ph, 2.0, LIGHTGRAY);
-                draw_text("SELECT WORLD", px + 16.0, py + 30.0, 20.0, GOLD);
-
-                let mut my = py + 50.0;
-                for (i, m) in maps.iter().enumerate() {
-                    let label = format!("{}  [{}]", m.title, m.tag);
-                    if button(px + 16.0, my, pw - 32.0, 52.0, &label, i == data.map_index) {
-                        data.map_index = i;
-                        data.save();
-                    }
-                    my += 60.0;
-                }
-
-                if button(px, sh - 84.0, 190.0, 52.0, "PLAY", true) {
-                    let map = &maps[data.map_index];
-                    loading_seed = map.seed;
-                    loading_target_rd = if data.low_spec { 2 } else { 4 };
-                    loading_progress = 0.0;
-                    screen = AppScreen::Loading;
-                }
-
-                let low_label = if data.low_spec {
-                    "Low Spec: ON"
-                } else {
-                    "Low Spec: OFF"
-                };
-                if button(px + 205.0, sh - 84.0, 200.0, 52.0, low_label, false) {
-                    data.low_spec = !data.low_spec;
-                    data.save();
-                }
-
-                if button(px + 420.0, sh - 84.0, 200.0, 52.0, "LOAD SAVE", false) {
-                    if let Some((w, p)) = load_world("world.bin") {
-                        world = Some(w);
-                        player = p;
-                        renderer = ChunkRenderer::new();
-                        inventory = Inventory::new();
-                        screen = AppScreen::InGame;
-                    }
-                }
-
-                draw_text(
-                    "Version v0.4.0  •  Offline Account  •  Legacy Console Inspired",
-                    16.0,
-                    sh - 16.0,
-                    15.0,
-                    GRAY,
-                );
-            }
-
-            AppScreen::AccountModal => {
-                clear_background(Color::new(0.09, 0.11, 0.15, 1.0));
-                draw_text("OFFLINE ACCOUNT", 40.0, 80.0, 28.0, WHITE);
-                draw_text(
-                    "Enter username (saved locally, no online auth):",
-                    40.0,
-                    130.0,
-                    20.0,
-                    LIGHTGRAY,
-                );
-                draw_rectangle(40.0, 150.0, 340.0, 44.0, Color::new(0.20, 0.22, 0.28, 1.0));
-                draw_rectangle_lines(40.0, 150.0, 340.0, 44.0, 2.0, WHITE);
-                draw_text(&name_buf, 52.0, 180.0, 22.0, WHITE);
-
-                while let Some(c) = get_char_pressed() {
-                    if (c.is_ascii_alphanumeric() || c == '_') && name_buf.len() < 16 {
-                        name_buf.push(c);
-                    }
-                }
-                if is_key_pressed(KeyCode::Backspace) {
-                    name_buf.pop();
-                }
-
-                if button(40.0, 220.0, 140.0, 44.0, "SAVE", true) {
-                    if !name_buf.is_empty() {
-                        data.username = name_buf.clone();
-                        data.save();
-                    }
-                    screen = AppScreen::Launcher;
-                }
-                if button(200.0, 220.0, 140.0, 44.0, "CANCEL", false) {
-                    screen = AppScreen::Launcher;
-                }
-            }
-
-            AppScreen::Loading => {
-                clear_background(Color::new(0.08, 0.10, 0.14, 1.0));
-                draw_text("LOADING WORLD...", 40.0, sh * 0.40, 30.0, WHITE);
-                loading_progress += dt * 1.8;
-
-                let bar_w = (sw * 0.6).min(520.0);
-                let bar_x = (sw - bar_w) / 2.0;
-                let bar_y = sh * 0.50;
-                draw_rectangle(bar_x, bar_y, bar_w, 28.0, Color::new(0.18, 0.20, 0.26, 1.0));
-                draw_rectangle_lines(bar_x, bar_y, bar_w, 28.0, 2.0, WHITE);
-
-                let pct = loading_progress.min(1.0);
-                draw_rectangle(
-                    bar_x + 2.0,
-                    bar_y + 2.0,
-                    (bar_w - 4.0) * pct,
-                    24.0,
-                    Color::new(0.28, 0.68, 0.34, 1.0),
-                );
-                draw_text(
-                    &format!("Generating chunks... {}%", (pct * 100.0) as i32),
-                    bar_x,
-                    bar_y + 54.0,
-                    20.0,
-                    LIGHTGRAY,
-                );
-
-                if loading_progress >= 1.0 {
-                    let mut w = World::new(loading_seed, loading_target_rd);
-                    let pcx = (8.0 / CHUNK_SIZE as f32).floor() as i32;
-                    let pcz = (8.0 / CHUNK_SIZE as f32).floor() as i32;
-                    for dx in -loading_target_rd..=loading_target_rd {
-                        for dz in -loading_target_rd..=loading_target_rd {
-                            w.load_chunk(pcx + dx, pcz + dz);
-                        }
-                    }
-                    let mut p = Player::new();
-                    p.pos.y = w.get_surface_y(8, 8) + 1.0;
-
-                    world = Some(w);
-                    player = p;
-                    renderer = ChunkRenderer::new();
-                    inventory = Inventory::new();
-                    touch = TouchControls::new();
-                    look_active = false;
-                    screen = AppScreen::InGame;
-                }
-            }
-
-            AppScreen::InGame => {
-                let touch_state = touch.update();
-                let _ = inventory.handle_hotbar_input(sw, sh);
-
-                if touch_state.back_pressed || is_key_pressed(KeyCode::Escape) {
-                    if let Some(w) = &world {
-                        let _ = save_world(w, &player, "world.bin");
-                    }
-                    look_active = false;
-                    screen = AppScreen::Launcher;
-                    continue;
-                }
-
-                if is_key_pressed(KeyCode::F5) {
-                    if let Some(w) = &world {
-                        let _ = save_world(w, &player, "world.bin");
-                    }
-                }
-                if is_key_pressed(KeyCode::F9) {
-                    if let Some((w, p)) = load_world("world.bin") {
-                        world = Some(w);
-                        player = p;
-                        renderer.clear();
-                    }
-                }
-
-                let mouse_delta = if look_active {
-                    mouse_delta_position()
-                } else {
-                    Vec2::ZERO
-                };
-                if is_key_pressed(KeyCode::Tab) {
-                    look_active = !look_active;
-                }
-
-                let w = world.as_mut().unwrap();
-
-                player.update(
-                    dt,
-                    w,
-                    touch_state.move_vec,
-                    touch_state.look_vec,
-                    mouse_delta,
-                    touch_state.jump_pressed,
-                );
-                w.update_chunks_around(player.pos.x, player.pos.z);
-
-                let mouse_break = is_mouse_button_pressed(MouseButton::Left) && look_active;
-                let mouse_place = is_mouse_button_pressed(MouseButton::Right) && look_active;
-
-                if mouse_break || touch_state.break_pressed {
-                    if let Some((cx, cz)) = player.try_break(w) {
-                        renderer.invalidate(cx, cz);
-                    }
-                }
-                if mouse_place || touch_state.place_pressed {
-                    if let Some((cx, cz)) = player.try_place(w, inventory.selected_block()) {
-                        renderer.invalidate(cx, cz);
-                    }
-                }
-
-                let pcx = (player.pos.x / CHUNK_SIZE as f32).floor() as i32;
-                let pcz = (player.pos.z / CHUNK_SIZE as f32).floor() as i32;
-                let rd = w.render_distance;
-                for dx in -rd..=rd {
-                    for dz in -rd..=rd {
-                        renderer.ensure(pcx + dx, pcz + dz, w);
-                    }
-                }
-
-                let cam_pos = player.pos + vec3(0.0, 1.62, 0.0);
-                let target = cam_pos + player.forward();
-                set_camera(&Camera3D {
-                    position: cam_pos,
-                    target,
-                    up: vec3(0.0, 1.0, 0.0),
-                    fovy: 70.0,
-                    ..Default::default()
-                });
-
-                let t = (get_time() as f32 * 0.04) % 1.0;
-                clear_background(sky_color(t));
-
-                renderer.draw();
-                w.draw_entities();
-
-                set_default_camera();
-
-                draw_line(sw / 2.0 - 10.0, sh / 2.0, sw / 2.0 + 10.0, sh / 2.0, 2.0, WHITE);
-                draw_line(sw / 2.0, sh / 2.0 - 10.0, sw / 2.0, sh / 2.0 + 10.0, 2.0, WHITE);
-
-                draw_text(
-                    &format!(
-                        "Pos: {:.1}, {:.1}, {:.1}  |  Chunks: {}  |  FPS: {}",
-                        player.pos.x,
-                        player.pos.y,
-                        player.pos.z,
-                        w.chunks.len(),
-                        get_fps()
-                    ),
-                    10.0,
-                    26.0,
-                    18.0,
-                    WHITE,
-                );
-                draw_text(
-                    "WASD:Move  Space:Jump  Tab:MouseLook  LMB:Break  RMB:Place  1-9:Block  F5:Save  F9:Load",
-                    10.0,
-                    sh - 68.0,
-                    15.0,
-                    LIGHTGRAY,
-                );
-
-                inventory.draw(sw, sh);
-                touch.draw(sw, sh);
-            }
-        }
-
+        let action = app.frame();
         next_frame().await;
+        if let Some(Action::Launch) = action {
+            app.launch().await;
+        }
     }
 }

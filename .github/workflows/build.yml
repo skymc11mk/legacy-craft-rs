@@ -75,6 +75,11 @@ jobs:
             echo 'INPUT(-lgcc)' > "$d/libunwind.a"
             echo "patched $d"
           done
+          B="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$B/aarch64-linux-android21-clang" >> "$GITHUB_ENV"
+          echo "CC_armv7_linux_androideabi=$B/armv7a-linux-androideabi21-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$B/llvm-ar" >> "$GITHUB_ENV"
+          echo "AR_armv7_linux_androideabi=$B/llvm-ar" >> "$GITHUB_ENV"
       - name: Downgrade Cargo.lock to v3
         run: |
           if [ -f Cargo.lock ]; then sed -i 's/^version = 4$/version = 3/' Cargo.lock; head -3 Cargo.lock; fi
