@@ -85,11 +85,14 @@ jobs:
           if [ -f Cargo.lock ]; then sed -i 's/^version = 4$/version = 3/' Cargo.lock; head -3 Cargo.lock; fi
       - name: Make dependencies readable by cargo-quad-apk
         run: |
-          cargo update -p idna_adapter --precise 1.2.0 || true
+          cargo fetch
+          cargo update -p url --precise 2.5.0 || cargo update -p url --precise 2.5.1 || echo "could not pin url"
           sed -i 's/^version = 4$/version = 3/' Cargo.lock
           cargo fetch
           grep -rl --include=Cargo.toml '^edition = "2024"' "$HOME/.cargo/registry/src" | while read -r f; do sed -i 's/^edition = "2024"/edition = "2021"/' "$f"; echo "patched $f"; done || true
           sed -i 's/^version = 4$/version = 3/' Cargo.lock
+          echo "icu crates in lock: $(grep -c 'name = "icu_' Cargo.lock || true)"
+          grep -A1 'name = "url"' Cargo.lock || true
           head -3 Cargo.lock
       - name: Build APK
         env:
@@ -103,7 +106,7 @@ jobs:
             done || true
           }
           ok=0
-          for i in 1 2 3 4; do
+          for i in $(seq 1 40); do
             set +e
             cargo quad-apk build --release 2>&1 | tee /tmp/qa.log
             rc=${PIPESTATUS[0]}
