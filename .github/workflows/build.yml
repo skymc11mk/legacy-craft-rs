@@ -13,10 +13,10 @@ jobs:
         include:
           - os: ubuntu-22.04
             name: legacy-craft-linux
-            path: target/release/legacy-craft-rs
+            path: target/release/legacycraft
           - os: windows-latest
             name: legacy-craft-windows
-            path: target/release/legacy-craft-rs.exe
+            path: target/release/legacycraft.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
