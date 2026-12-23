@@ -37,6 +37,10 @@
     {
       "name": "sunset",
       "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/skins/sunset.png"
+    },
+    {
+      "name": "midnight_rogue",
+      "url": "https://raw.githubusercontent.com/skymc11mk/legacy-craft-rs/main/skins/midnight_rogue.png"
     }
   ]
 }
